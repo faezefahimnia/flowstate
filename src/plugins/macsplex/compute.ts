@@ -1,4 +1,4 @@
-// MACSPlex plugin, calculations: method specification v1.6 (decisions D1 to D14, see README.md). Everything goes
+// MACSPlex plugin, calculations: method specification v1.7 (decisions D1 to D14, see README.md). Everything goes
 // through `fs`; no UI. The same rules are implemented in the Python reference (macsplex_ref); both must give the same
 // numbers on the same gates. Each rule names the decision it implements.
 import type { GateGeom, PluginContext, PluginSample } from '../api';
@@ -7,7 +7,7 @@ import { parseCytExpertXit } from '../../core/cytexpert';
 import { DEFAULT_REPORTER, ISOTYPES, SINGLES_NAME, TETRASPANINS } from './beads';
 import { conditionKey, donorKey, layoutFromNames, readWellName, stainingsDiffer, stainWords, type AutoLayout } from './names';
 
-export const METHOD_VERSION = '1.6';
+export const METHOD_VERSION = '1.7';
 export const STATE_VERSION = 1;
 
 // ------------------------------------------------------------------ state (saved with the workspace)
@@ -92,6 +92,8 @@ export interface MacsplexState {
   tubes: TubeName[] | null;
   /** D1 (v1.5): donor labels used in the names besides the built-in ones ("HC, MI") */
   donorLabels: string;
+  /** D1 (v1.7): when no name says blank, the first well of each staining is its beads-only well */
+  firstIsBlank: boolean;
   /** planned volume (µL) of the automatic layout, for the early-stop flag */
   plannedVolume: number | null;
   /** D7: model B on/off */
@@ -118,6 +120,7 @@ export const DEFAULT_STATE: MacsplexState = {
   layoutFor: [],
   tubes: null,
   donorLabels: '',
+  firstIsBlank: true,
   plannedVolume: 120,
   modelB: false,
   limits: DEFAULT_LIMITS,
@@ -186,6 +189,7 @@ export function parseState(raw: unknown): MacsplexState | null {
     layoutFor: Array.isArray(raw.layoutFor) ? raw.layoutFor.filter((x): x is string => typeof x === 'string') : [],
     tubes: Array.isArray(raw.tubes) ? raw.tubes.filter(isObj).map((t) => ({ uid: str(t.uid, ''), name: str(t.name, ''), fileName: str(t.fileName, '') })) : null,
     donorLabels: str(raw.donorLabels, ''),
+    firstIsBlank: raw.firstIsBlank !== false,
     plannedVolume: raw.plannedVolume === null ? null : typeof raw.plannedVolume === 'number' && Number.isFinite(raw.plannedVolume) ? raw.plannedVolume : 120,
     modelB: raw.modelB === true,
     limits,
@@ -433,12 +437,12 @@ function namesOf(s: PluginSample, tubes: TubeName[]): string[] {
 }
 
 /** The plate layout read from the names of the loaded wells (D1, v1.4; rules in names.ts). */
-export function autoLayout(fs: PluginContext<MacsplexState>, st: Pick<MacsplexState, 'tubes' | 'plannedVolume' | 'donorLabels'>): AutoLayout {
+export function autoLayout(fs: PluginContext<MacsplexState>, st: Pick<MacsplexState, 'tubes' | 'plannedVolume' | 'donorLabels'> & Partial<Pick<MacsplexState, 'firstIsBlank'>>): AutoLayout {
   const wells = fs
     .samples()
     .map((s) => ({ well: normalizeWell(s.keywords['$SMNO'] ?? ''), names: namesOf(s, st.tubes ?? []) }))
     .filter((w, i, all) => w.well && all.findIndex((x) => x.well === w.well) === i);
-  const a = layoutFromNames(wells, st.plannedVolume, pairBlanks, st.donorLabels);
+  const a = layoutFromNames(wells, st.plannedVolume, pairBlanks, st.donorLabels, st.firstIsBlank !== false);
   // files of another experiment than the opened .xit
   const tubes = st.tubes ?? [];
   const foreign = tubes.length ? fs.samples().filter((s) => s.keywords['TBID'] && !tubes.some((t) => sameUid(t.uid, s.keywords['TBID']))) : [];
@@ -448,7 +452,7 @@ export function autoLayout(fs: PluginContext<MacsplexState>, st: Pick<MacsplexSt
 }
 
 /** The layout in use: the opened or edited CSV, else the automatic one; null when there is none. */
-export function layoutOf(fs: PluginContext<MacsplexState>, st: MacsplexState): { rows: LayoutRow[]; errors: string[]; notes: string[]; source: 'csv' | 'names' } | null {
+export function layoutOf(fs: PluginContext<MacsplexState>, st: MacsplexState): { rows: LayoutRow[]; errors: string[]; notes: string[]; source: 'csv' | 'names'; byPosition?: boolean } | null {
   if (st.layoutText.trim()) return { ...parseLayout(st.layoutText), notes: [], source: 'csv' };
   if (!st.tubes) return null;
   const a = autoLayout(fs, st);
@@ -747,6 +751,8 @@ export function reporterLabel(fs: PluginContext<MacsplexState>, reporter: string
   return fs.channels().find((c) => c.name === id)?.label || id || reporter;
 }
 
+/** AF647 is read in the APC channel */
+const readIn = (dyes: string[], channelDye: string) => dyes.some((d) => d === channelDye || (d === 'AF647' && channelDye === 'APC'));
 const dyeOfChannel = (label: string) => (/V450|\bPB\b|Pacific|405/i.test(label) ? 'AF405' : /APC|R660/i.test(label) ? 'APC' : '');
 
 /**
@@ -883,6 +889,33 @@ export function analyse(fs: PluginContext<MacsplexState>, st: MacsplexState): Re
     if (x.role !== 'blank' && x.blank_group) x.model_A = x.median - x.blank_mean;
   }
 
+  // v1.7: do the blanks look like beads without EVs? Per well the 90th percentile of its bead medians, in both reporters
+  const reporters = [...new Set([reporter, fs.findChannel(secondReporter(fs, st)) ?? reporter])];
+  const level = (w: string, ch: string) => {
+    const v = beads.map((b) => fs.stat(byWell.get(w)!.id, st.beads[b], 'median', ch)).filter(Number.isFinite).sort((a, b) => a - b);
+    return v.length ? quantileSorted(Float32Array.from(v), 0.9) : NaN;
+  };
+  const highBlanks = new Set<string>();
+  let clearBlanks = 0;
+  for (const g of blankGroups) {
+    const of = (role: Role) => layout.filter((r) => r.role === role && r.blank_group === g && !r.failed && byWell.get(r.well)!.loaded).map((r) => r.well);
+    const smp = of('sample');
+    if (!smp.length) continue;
+    let clear = false;
+    for (const ch of reporters) {
+      const s = smp.map((w) => level(w, ch)).filter(Number.isFinite);
+      for (const w of of('blank')) {
+        const v = level(w, ch);
+        if (v > 0 && s.some((x) => v > 2 * Math.max(x, 0))) highBlanks.add(w);
+        if (s.length && s.every((x) => x > 2 * Math.max(v, 0))) clear = true;
+      }
+    }
+    if (clear) clearBlanks++;
+  }
+  if (highBlanks.size) notes.push(`These blanks are brighter than a sample of their staining (more than 2 times): ${[...highBlanks].join(', ')}. Swapped wells, a wrong layout or carry-over?`);
+  const noEvidence = !!lo?.byPosition && !clearBlanks;
+  if (noEvidence) notes.push('The blanks were taken by position, and in no staining are the samples clearly brighter than that well. It may be a sample: check the layout before using any value.');
+
   // D7: model B (optional); failed unstained wells left out of the offsets (v1.3)
   if (st.modelB) {
     const u = new Map(beads.map((b) => [b, mean(B.filter((x) => x.role === 'unstained' && x.bead === b && !failed(x)).map((x) => x.median))]));
@@ -906,7 +939,7 @@ export function analyse(fs: PluginContext<MacsplexState>, st: MacsplexState): Re
     const x = nameOf.get(w)!;
     return reporterDye === 'AF405' || (x.reagents.length > 0 && !x.reagents.includes('TSPN'));
   };
-  const otherDye = new Set(wellsInOrder.filter((w) => reporterDye && nameOf.get(w)!.dyes.length && !nameOf.get(w)!.dyes.includes(reporterDye)));
+  const otherDye = new Set(wellsInOrder.filter((w) => reporterDye && nameOf.get(w)!.dyes.length && !readIn(nameOf.get(w)!.dyes, reporterDye)));
   for (const w of wellsInOrder) {
     const usable = tsp.length > 0 && !absent.length;
     const tv = usable ? tsp.map((b) => at(w, b)) : [];
@@ -1129,6 +1162,8 @@ export function analyse(fs: PluginContext<MacsplexState>, st: MacsplexState): Re
     layout_notes: lo?.notes.join(' ') ?? '',
     plate_flags: flags(
       [Number.isFinite(rho) && rho < L.orderRho, 'order_trend'],
+      [!!lo?.byPosition, 'blank_by_position'],
+      [highBlanks.size > 0 || noEvidence, 'blank_check'],
       [asTemplate, 'gates_template'],
       [outdated, 'gates_outdated'],
       [refGone, 'reference_missing'],

@@ -257,6 +257,57 @@ const file = (well: string, apc: number, kw: Record<string, string>) => {
   return new File([writeFcs({ channels, data, keywords: { $SMNO: well, $DATE: '29-Oct-2026', $BTIM: '10:00:00', ...kw } }) as BlobPart], `01-Well-${well}.fcs`);
 };
 
+describe('MACSPlex names of real style (v1.7)', () => {
+  const run = (r: string, a: number, b: number, n: string) => Object.fromEntries(Array.from({ length: b - a + 1 }, (_, i) => [`${r}${a + i}`, `01-${n}-${r}${a + i}`]));
+  const blanks = (rows: LayoutRow[]) => rows.filter((r) => r.role === 'blank').map((r) => r.well).sort();
+
+  it.each([
+    ['01-TSPN APO-A1', 'TSPN APO', ['Apotracker', 'TSPN'], []],
+    ['01-APO DUERA-A1', 'APO DUERA', ['Apotracker', 'Duramycin'], []],
+    ['01-DURA405-A1', 'DURA405', ['Duramycin'], ['AF405']],
+    ['01-APO 647-A1', 'APO 647', ['Apotracker'], ['AF647']],
+    ['01-SA ONLY Well-A1', 'SA ONLY', ['SA'], []],
+    ['S1 Apo SA-AF405', 'S1 Apo SA-AF405', ['Apotracker'], ['AF405']], // SA only carries the dye
+    ['SA TSPN', 'SA TSPN', ['TSPN'], []], // initials
+    ['S1647 TSPN', 'S1647 TSPN', ['TSPN'], []],
+    ['CD647', 'CD647', [], []],
+    ['DURACLONE', 'DURACLONE', [], []],
+  ])('%s', (n, text, reagents, dyes) => {
+    expect(readWellName([n], 'A1')).toMatchObject({ text, reagents, dyes });
+  });
+
+  it('no name says blank: the first well of each staining, with a note', () => {
+    const l = layout({ ...run('A', 1, 4, 'TSPN APO'), ...run('A', 5, 8, 'TSPN ONLY'), ...run('B', 1, 4, 'CD DURA'), ...run('C', 1, 4, 'SA ONLY Well') });
+    expect(blanks(l.rows)).toEqual(['A1', 'A5', 'B1', 'C1']);
+    expect(l.byPosition).toBe(true);
+    expect(l.notes.join(' ')).toMatch(/by position: .*Compare with the bench sheet/);
+    const b = blankOf(l.rows);
+    expect(b.A4).toBe(b.A1);
+    expect(b.A6).toBe(b.A5);
+    expect(b.A1).not.toBe(b.A5);
+    expect(l.rows.filter((r) => r.replicate_group === 'TSPN APO').map((r) => r.well)).toEqual(['A2', 'A3', 'A4']);
+    expect(blanks(layout({ A1: 'TSPN', B1: 'TSPN', C1: 'TSPN', D1: 'TSPN', A2: 'CD143', B2: 'CD143', C2: 'CD143', D2: 'CD143' }).rows)).toEqual(['A1', 'A2']);
+  });
+
+  it('never by position when the names say more, or the plate is built differently', () => {
+    const none = (n: Record<string, string>) => {
+      const l = layout(n);
+      expect(blanks(l.rows)).toEqual([]);
+      expect(l.notes.join(' ')).toMatch(/No blank well found/);
+    };
+    none(run('A', 1, 3, 'TSPN')); // 3 replicates
+    none({ A1: 'TSPN', A2: 'TSPN', A3: 'TSPN', A5: 'TSPN' });
+    none({ ...run('A', 1, 4, 'S1 TSPN'), ...run('B', 1, 4, 'S2 CD143') });
+    none({ ...run('A', 1, 4, 'D1 TSPN'), ...run('B', 1, 4, 'D2 TSPN') });
+    none({ ...run('A', 1, 4, 'plasma'), ...run('B', 1, 4, 'urine') });
+    none({ ...run('A', 1, 4, 'CD4'), ...run('B', 1, 4, 'CD8') });
+    // one named blank is enough to leave the others alone
+    expect(blanks(layout({ A1: 'blank TSPN', ...run('A', 2, 4, 'TSPN'), ...run('B', 1, 4, 'CD143') }).rows)).toEqual(['A1']);
+    // switched off
+    expect(blanks(layoutFromNames([1, 2, 3, 4].map((i) => ({ well: `A${i}`, names: ['TSPN'] })), 120, pairBlanks, '', false).rows)).toEqual([]);
+  });
+});
+
 describe('MACSPlex analysis with the automatic layout', () => {
   const st = () => useStore.getState();
   const fs = contextFor(macsplex);
@@ -296,6 +347,30 @@ describe('MACSPlex analysis with the automatic layout', () => {
     expect(e.wells.find((w) => w.well === 'A2')!.flags).toContain('blank_staining');
     expect(e.wells.find((w) => w.well === 'A3')!.flags).not.toContain('blank_staining');
     expect(e.notes.join(' ')).toMatch(/another staining.*A2/);
+  });
+
+  it('blanks by position are flagged, and checked against the samples of their staining', async () => {
+    const plate = async (apc: number[]) => {
+      for (const id of [...engine.samples.keys()]) engine.removeSample(id);
+      st().replaceWorkspace(emptyWorkspace());
+      await loadFcsFiles(apc.map((v, i) => file(`A${i + 1}`, v, { TBNM: `01-TSPN-A${i + 1}` })));
+      const s0: MacsplexState = { ...DEFAULT_STATE, template: TEMPLATE, mode: 'template', tubes: [] };
+      fs.setState(s0);
+      createGates(fs, s0, st().ws.samples[0].id);
+      return run(fs.getState()!);
+    };
+    const ok = await plate([100, 1100, 1100, 1100]);
+    expect(ok.summary.find((x) => x.bead === 'CD9')).toMatchObject({ mean_A: 1000, n: 3 });
+    expect(ok.run.plate_flags).toContain('blank_by_position');
+    expect(ok.run.plate_flags).not.toContain('blank_check');
+    // the beads-only well is the last one
+    const swapped = await plate([1100, 1100, 1100, 100]);
+    expect(swapped.run.plate_flags).toContain('blank_check');
+    expect(swapped.notes.join(' ')).toMatch(/brighter than a sample of their staining.*A1/);
+    // 4 replicates and no blank
+    const none = await plate([1100, 1100, 1100, 1100]);
+    expect(none.run.plate_flags).toContain('blank_check');
+    expect(none.notes.join(' ')).toMatch(/in no staining are the samples clearly brighter/);
   });
 
   it('donor table: each donor counts once, whatever its number of wells', async () => {

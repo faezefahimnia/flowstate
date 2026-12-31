@@ -3,7 +3,7 @@
 - Protocol version: 1.1 (draft; items marked **[SET]** must be filled in by the lab before first use)
 - Kit: MACSPlex EV Kit IO, human, order no. 130-122-209 (24 tests) or 130-108-813 (96 tests); 37 marker beads, 2 isotype
   control beads. 130-108-813 was formerly sold as "MACSPlex Exosome Kit, human", the name used by the plugin.
-- Software: FlowState, plugin method v1.6 (plugin 0.5.0) or later; record the commit you use. Protocol v1.0 was written for method v1.3 (commit `5e8594e`)
+- Software: FlowState, plugin method v1.7 (plugin 0.6.0) or later; record the commit you use. Protocol v1.0 was written for method v1.3 (commit `5e8594e`)
 - Scope: raw FCS files to exported tables. Bench steps are listed only where they decide whether the analysis is valid.
 
 Evidence grades used below:
@@ -230,7 +230,10 @@ The plugin flags; it never removes data. Fixed actions:
 | G4 | Export with unconfirmed gates; no checksums, compensation state or gate coordinates | Fixed except checksums: file named DRAFT, flag `gates_not_confirmed`, sheet `gate_points`. Checksums: step 1 |
 | G5 | Technical and biological replicates not separated | Fixed: donors, sheet `donors` (n = donors) |
 
-- All of v1.4 to v1.6 was tested on synthetic files only, and not against the Python reference.
+- v1.4 to v1.6 were tested on synthetic files only. v1.7 was also run with the experiment file and the exported statistics of one
+  real plate (names, gates, blank subtraction); gating of real events is still untested. None of them was compared with the Python reference.
+- v1.7: name the beads-only wells ("Blank TSPN"). Without such names the first well of each staining is assumed to be the blank
+  (flag `blank_by_position`); compare with the bench sheet.
 - For v1.3:
 - Checks that passed: 25 of 25 plugin tests; type check; identical results on repeated runs and with reversed file order.
 - Not tested: real plates. A different reference well also gave identical results, but the synthetic wells had identical bead positions, so

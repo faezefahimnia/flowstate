@@ -359,6 +359,9 @@ function LayoutCard({ fs, s, revision, update }: { fs: Fs; s: MacsplexState; rev
           own donor labels
           <DraftInput width={90} label="own donor labels" value={s.donorLabels} onSave={(v) => update({ donorLabels: v.trim() })} />
         </label>
+        <label className="hint" title="Used only when no name says blank, and the names are stainings only, each in one unbroken run of 4 or more wells">
+          <input type="checkbox" checked={s.firstIsBlank} onChange={(e) => update({ firstIsBlank: e.target.checked })} /> unnamed blanks: first well of each staining
+        </label>
         <button className="btn sm" disabled={!rows.length} onClick={() => set(pairBlanks(rows, 'column'))}>
           Pair with blanks in the same column
         </button>
@@ -739,7 +742,7 @@ const plugin: FlowStatePlugin<MacsplexState> = {
   apiVersion: PLUGIN_API_VERSION,
   id: 'macsplex',
   name: 'MACSPlex',
-  version: '0.5.0',
+  version: '0.6.0',
   description:
     'MACSPlex bead assays: gating from a CytExpert template in checked steps, blank subtraction, tetraspanin normalization, replicate summaries, QC flags.',
   author: 'Faeze',

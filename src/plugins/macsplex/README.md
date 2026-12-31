@@ -1,13 +1,13 @@
 # MACSPlex Exosome plugin
 
 Analysis of the MACSPlex Exosome Kit (human; 37 marker capture beads and 2 isotype control beads) in FlowState,
-following a fixed, versioned method (method specification v1.6, decisions D1 to D14). A Python reference implementation
+following a fixed, versioned method (method specification v1.7, decisions D1 to D14). A Python reference implementation
 of the same method (`macsplex_ref`, kept outside this repository) gives identical numbers on the same gates; the plugin
 was checked against it (method v1.3) on synthetic files (tests/macsplex.test.ts, the same hand-computed values as the reference's
 tests) and on real experiments (results not in this repository). The automatic layout (v1.4) and the donor table (v1.5) change
 no earlier formula. **v1.6 changes one result:** normalized values are no longer computed from two tetraspanins when the
-third has no value (D9); everything else in v1.6 is reading of names, checks and flags. v1.4 to v1.6 have not been checked
-against the reference.
+third has no value (D9); everything else in v1.6 is reading of names, checks and flags. v1.4 to v1.7 have not been checked
+against the reference. **v1.7 changes no formula**, but plates whose names say no blank can now get one by position (step 1).
 
 ## Steps
 
@@ -17,11 +17,16 @@ against the reference.
      name (`TBNM`), else the file name; a default name ("01-Well-A1") is passed over;
    - blank: "blank", "beads only", "MACSPlex buffer", "no EV", "without sample" or "Leerwert" in the name; "buffer" or
      "Puffer" only without a donor or other words ("D1 PBS buffer TSPN" is a sample, with a note);
-   - staining: tetraspanins (TSPN, CD9/CD63/CD81), CD143 (ACE), Apotracker (Apo), annexin V, isotype; dyes APC and
-     AF405; any other CD number or word that a blank and a sample share. A word that is the staining of another blank must
+   - staining: tetraspanins (TSPN, CD9/CD63/CD81), CD143 (ACE), Apotracker (Apo), duramycin (Dura; v1.7), annexin V, isotype,
+     streptavidin (SA) when it stands alone (v1.7); dyes APC, AF647 (read in the APC channel; v1.7) and AF405; any other CD number or word that a blank and a sample share. A word that is the staining of another blank must
      be in the chosen blank too;
    - **each sample gets all blanks of the plate with the same staining**, wherever they are. None or several fitting: no
      blank, flag `no_blank` and a note, never a guess;
+   - **no name says blank (v1.7):** the first well of each staining is taken as its beads-only well, but only if every
+     name is known detection reagents and nothing else (no sample, donor or other word), and each staining is one
+     unbroken run of 4 or more wells along a row or a column (1 blank and 3 replicates). This is an assumption about the
+     plate, not something the file says: the note lists the wells, the plate gets the flag `blank_by_position`, and
+     "unnamed blanks" turns it off. "Blank" in the names is safer;
    - blanks that name no staining: used for all when the plate has one staining, else paired by position with a note,
      and only if each blank group then serves one staining;
    - donor (v1.5): "Donor 1", "D1", "Spender 1", "HD1", "Healthy donor 1", "Patient 1", "Pat1", "Subject 1", "Proband 1",
@@ -90,7 +95,10 @@ against the reference.
    (no `$VOL`, so `early_stop` cannot be checked) and `own_gate`.
    v1.6: `norm_not_tspn` (normalized, but the staining is not the tetraspanin mix), `compensated`, `other_dye` (the name
    says another dye than the reporter); plate: `gates_not_confirmed`, `gates_outdated` (another template opened since),
-   `reference_missing`, `gate_corrected`, `layout_other_samples`. The limits are
+   `reference_missing`, `gate_corrected`, `layout_other_samples`.
+   v1.7, plate: `blank_by_position`; `blank_check` (90th percentile over the bead medians of a well: a blank more than 2 times
+   brighter than a sample of its staining in either reporter, or, for blanks by position, no staining with samples more than
+   2 times brighter than the blank; limit provisional). The limits are
    adjustable; those marked provisional in the specification are not yet validated.
 9. **Export.** `donors`, `summary`, `beads`, `wells`, `blanks`, `gates`, `run` as CSV or one Excel workbook (all tables per reporter, and `gate_points`: the
    vertices of every gate); values unrounded.

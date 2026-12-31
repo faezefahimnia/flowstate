@@ -1,4 +1,4 @@
-// MACSPlex plugin, plate layout from names (decision D1, method v1.6): the staining of each well, its donor, its
+// MACSPlex plugin, plate layout from names (decision D1, method v1.7): the staining of each well, its donor, its
 // blanks and its replicates read from the tube names of the CytExpert experiment (.xit) or the FCS files. Pure functions.
 //
 // Rule: a sample is paired with the blanks of the same staining. Nothing is guessed: a sample without exactly one
@@ -40,6 +40,8 @@ export interface WellName {
 export interface AutoLayout {
   rows: LayoutRow[];
   notes: string[];
+  /** no name says blank: the first well of each staining was taken (v1.7) */
+  byPosition?: boolean;
 }
 
 const S = '[^A-Za-z0-9]'; // any separator
@@ -55,11 +57,16 @@ const REAGENTS: [string, RegExp][] = [
   ['Apotracker', re(`${L}apo${S}?tracker`)],
   ['Apotracker', re(`${L}apo(?:-?15(?!\\d))?${R}`)],
   ['Annexin V', re(`${L}(?:annexin|anx|ann(?=${S}?V${R}))(?:${S}?(?:V|A5)${R})?`)],
+  ['Duramycin', re(`${L}du(?:e)?ra(?:mycin)?${R}`)],
+  // streptavidin with a dye and nothing else; not "SA1" (a sample)
+  ['SA', re(`${L}(?:streptavidin${R}|SA(?=${S}|4\\d\\d|6\\d\\d|$))`)],
   ['Isotype', re(`${L}(?:isotype|iso|IgG\\d?[ab]?)${R}`)],
 ];
 const DYES: [string, RegExp][] = [
   ['AF405', re(`(?<![A-Za-z0-9])(?:Alexa${S}*(?:Fluor)?${S}*F?|AF|A|F)?${S}?405(?!\\d)`)],
   ['AF405', re(`${L}V450${R}`)],
+  // read in the APC channel too; the lookbehind also allows "APO647"
+  ['AF647', re(`(?<![A-Za-z0-9])(?:Alexa${S}*(?:Fluor)?${S}*F?|AF|A|F)?${S}?647(?!\\d)`)],
   ['APC', re(`${L}(?:APC|R660)${R}`)],
 ];
 const CD = re(`${L}CD${S}?(\\d{1,3}[a-z]?)(?![A-Za-z0-9])`);
@@ -162,7 +169,10 @@ const subset = (a: string[], b: string[]) => a.every((x) => b.includes(x));
 export function withoutWell(name: string, well: string, keepWell = false): string {
   let t = name.replace(/\.(fcs|lmd)$/i, '').trim();
   const m = well.match(/^([A-P])(\d+)$/);
-  if (m) {
+  // CytExpert's own form "01-TSPN APO-A1": plate number, name, well
+  const full = m && t.match(new RegExp(`^\\d{2}-(?:(.*?)[\\s-]*)??(?:Well)?-${m[1]}0?${m[2]}$`, 'i'));
+  if (full) t = full[1] ?? '';
+  else if (m) {
     const found = [...t.matchAll(new RegExp(`(?<![A-Za-z0-9])(?:(?:\\d{1,3}${S})?well${S}*)${keepWell ? '' : '?'}${m[1]}0{0,2}${m[2]}(?![A-Za-z0-9])`, 'gi'))];
     const last = found[found.length - 1]; // the well usually ends the name; an earlier "A1" may be part of the sample
     if (last) t = cut(t, last.index!, last.index! + last[0].length);
@@ -188,7 +198,9 @@ function readText(text: string) {
   const setup = take(SETUP);
   const unstained = take(UNSTAINED);
   const blank = take(BLANK);
-  const reagents = uniq(REAGENTS.filter(([, r]) => take(r)).map(([n]) => n));
+  let reagents = uniq(REAGENTS.filter(([n, r]) => n !== 'SA' && take(r)).map(([n]) => n));
+  // streptavidin is a staining only when it stands alone; beside another one it is the carrier of the dye, or initials
+  if (!reagents.length && !/(?<![A-Za-z0-9])CD\s?\d/i.test(t) && take(REAGENTS.find(([n]) => n === 'SA')![1])) reagents = ['SA'];
   const dyes = uniq(DYES.filter(([, r]) => take(r)).map(([n]) => n));
   // a sign between two stainings, or directly at one, only joins them ("TSPN+Apo", "TSPN + Apo", "LPS+TSPN")
   const J = '[+\\-&/,]';
@@ -271,6 +283,7 @@ export function layoutFromNames(
   plannedVolume: number | null,
   pair: (rows: LayoutRow[], by: 'column' | 'row') => LayoutRow[],
   donorLabels = '',
+  firstIsBlank = true,
 ): AutoLayout {
   const notes: string[] = [];
   // do the names carry their wells? "C1 TSPN" in well C1 is sample C1 when the other names do not. File names are asked
@@ -329,6 +342,31 @@ export function layoutFromNames(
   const inBuffer = rows.filter((r) => I(r).bufferWord && r.role === 'sample').map((r) => r.well);
   if (inBuffer.length) notes.push(`"buffer" with a donor or other words is read as a sample, not as a blank: ${inBuffer.join(', ')}. Write "blank" for blanks.`);
 
+  /**
+   * The first well of every staining, when the plate is built that way: every name is known detection reagents and nothing
+   * else (no sample, donor or other word), each staining has one name, in unbroken runs of 4 or more wells (beads only and 3
+   * replicates) along a row or a column. Null for anything else: runs of 3 are more likely 3 replicates.
+   */
+  function firstWells(): Map<LayoutRow, string> | null {
+    const groups = [...byName.values()];
+    if (!groups.length || donors.size || rows.some((r) => r.role !== 'sample' || !named(r) || !/^[A-P]\d+$/.test(r.well))) return null;
+    const stains = groups.map((g) => stainLabel(I(g[0])) || I(g[0]).key);
+    if (new Set(stains).size !== stains.length) return null;
+    if (groups.some((g) => !I(g[0]).reagents.length || I(g[0]).rest.some((w) => !/^CD$/i.test(w)))) return null;
+    const out = new Map<LayoutRow, string>();
+    for (const g of groups) {
+      const down = new Set(g.map((r) => col(r.well))).size === 1;
+      const line = (r: LayoutRow) => (down ? col(r.well) : r.well.charCodeAt(0));
+      const pos = (r: LayoutRow) => (down ? r.well.charCodeAt(0) : col(r.well));
+      const s = [...g].sort((a, b) => line(a) - line(b) || pos(a) - pos(b));
+      const runs: LayoutRow[][] = [];
+      s.forEach((r, i) => (i && line(r) === line(s[i - 1]) && pos(r) - pos(s[i - 1]) === 1 ? runs[runs.length - 1].push(r) : runs.push([r])));
+      if (runs.some((r) => r.length < 4)) return null;
+      for (const r of runs) out.set(r[0], `blank ${I(r[0]).text}`);
+    }
+    return out;
+  }
+
   // replicates: wells of one donor with the same name; a name used in several plate columns with 2 or more wells each is split by
   // column (as before v1.4)
   const byName = new Map<string, LayoutRow[]>();
@@ -357,11 +395,24 @@ export function layoutFromNames(
   if (open.length)
     notes.push(`Names that differ only in a last number are kept as different samples: ${open.join(', ')}. For replicates use the same name or "rep1", "rep2".`);
 
+  // no name says blank: many plates start each staining with its beads-only well ("TSPN" in A1 to A4, A1 without EVs)
+  if (firstIsBlank && !rows.some((r) => r.role === 'blank')) {
+    const first = firstWells();
+    if (first) {
+      for (const [r, name] of first) Object.assign(r, { role: 'blank', replicate_group: '', sample_id: '', blank_group: name });
+      for (const g of byName.values()) for (const r of g) r.blank_group = `blank ${I(r).text}`;
+      notes.push(
+        `No name says "blank". The first well of each staining was taken as its beads-only well, by position: ${[...first.keys()].map((r) => r.well).join(', ')}. Compare with the bench sheet, or write "Blank" into these names.`,
+      );
+      return { rows, notes, byPosition: true };
+    }
+  }
+
   // blanks
   const blanks = rows.filter((r) => r.role === 'blank');
   const samples = rows.filter((r) => r.role === 'sample' && named(r));
   if (!blanks.length) {
-    if (samples.length) notes.push('No blank well found in the names (blank, beads only, buffer, no EV): no blank subtraction.');
+    if (samples.length) notes.push('No blank well found in the names (blank, beads only, buffer, no EV): no blank subtraction. Write "Blank" into the names of the beads-only wells, or set their role in the table.');
     return { rows, notes };
   }
   const blankCds = new Set(blanks.flatMap((b) => I(b).cds));
