@@ -9,6 +9,8 @@ no earlier formula. **v1.6 changes one result:** normalized values are no longer
 third has no value (D9); everything else in v1.6 is reading of names, checks and flags. v1.4 to v1.7 have not been checked
 against the reference. **v1.7 changes no formula**, but plates whose names say no blank can now get one by position (step 1).
 
+What was changed, checked and is still open: [docs/MACSPLEX_DEVELOPMENT_LOG.md](../../../docs/MACSPLEX_DEVELOPMENT_LOG.md).
+
 ## Steps
 
 1. **Layout (D1).** Read from the names when the CytExpert `.xit` is opened (v1.4, `names.ts`); no selection by hand:
