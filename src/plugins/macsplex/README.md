@@ -1,15 +1,30 @@
 # MACSPlex Exosome plugin
 
 Analysis of the MACSPlex Exosome Kit (human; 37 marker capture beads and 2 isotype control beads) in FlowState,
-following a fixed, versioned method (method specification v1.3, decisions D1 to D14). A Python reference implementation
+following a fixed, versioned method (method specification v1.4, decisions D1 to D14). A Python reference implementation
 of the same method (`macsplex_ref`, kept outside this repository) gives identical numbers on the same gates; the plugin
-was checked against it on synthetic files (tests/macsplex.test.ts, the same hand-computed values as the reference's
-tests) and on real experiments (results not in this repository).
+was checked against it (method v1.3) on synthetic files (tests/macsplex.test.ts, the same hand-computed values as the reference's
+tests) and on real experiments (results not in this repository). The automatic layout of v1.4 changes no formula; the
+reference takes it as the layout CSV saved by the plugin.
 
 ## Steps
 
-1. **Layout (D1).** A CSV pasted into the plugin: `well, role, sample_id, condition, dose, replicate_group,
-   blank_group, planned_volume_uL, failed`. Roles: sample, blank (beads + buffer + detection reagent), unstained,
+1. **Layout (D1).** Read from the names when the CytExpert `.xit` is opened (v1.4, `names.ts`); no selection by hand:
+   - name of a well: its tube name in the `.xit` (linked by the FCS keyword `TBID` or the file name), else the FCS tube
+     name (`TBNM`), else the file name; a default name ("01-Well-A1") is passed over;
+   - blank: "blank", "beads only", "buffer", "no EV" or "without sample" in the name;
+   - staining: tetraspanins (TSPN, CD9/CD63/CD81), CD143 (ACE), Apotracker (Apo), annexin V, isotype; dyes APC and
+     AF405; any other CD number or word that a blank and a sample share;
+   - **each sample gets all blanks of the plate with the same staining**, wherever they are. None or several fitting: no
+     blank, flag `no_blank` and a note, never a guess;
+   - blanks that name no staining: used for all when the plate has one staining, else paired by position with a note,
+     and only if each blank group then serves one staining;
+   - replicates: wells with the same name ("rep1", "rep2" ignored); a name used in several columns with 2 or more wells
+     each is split by column. Names that differ in a bare last number stay apart, with a note.
+
+   A layout CSV or a change in the table replaces it ("Read from the names" goes back). A sample whose blank names
+   another staining is flagged `blank_staining`. `run` records the source of the layout and its notes. CSV
+   columns: `well, role, sample_id, condition, dose, replicate_group, blank_group, planned_volume_uL, failed`. Roles: sample, blank (beads + buffer + detection reagent), unstained,
    sa_control, isotype_only, empty. Each sample is matched to its well by the FCS keyword `$SMNO`.
 2. **Gates in checked steps (D2).** One gate set for the whole plate:
    1. template: the bead positions of a CytExpert experiment (gates imported from its .xit, or a template pasted as

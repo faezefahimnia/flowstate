@@ -14,7 +14,7 @@ import {
   polygonCentroid,
   usePlateGates,
   alignPolygon,
-  draftLayout,
+  autoLayout,
   layoutToCsv,
   pairBlanks,
   templateFromXit,
@@ -396,9 +396,9 @@ describe('MACSPlex layout tools and raw results', () => {
     expect(r.summary).toEqual([]);
   });
 
-  it('a starting layout from the wells, blanks paired by column, CSV round trip', async () => {
+  it('the automatic layout lists the wells; blanks paired by column, CSV round trip', async () => {
     await plate();
-    const d = draftLayout(fs, 120);
+    const d = autoLayout(fs, { tubes: [], plannedVolume: 120 }).rows;
     expect(d.map((r) => r.well)).toEqual(['A1', 'B1', 'C1', 'A2', 'B2', 'A3', 'B3']); // column by column
     expect(d.every((r) => r.role === 'sample' && r.planned_volume_uL === 120 && r.blank_group === '')).toBe(true);
     const rows = d.map((r) => (r.well.startsWith('A') ? { ...r, role: 'blank' as const } : r));

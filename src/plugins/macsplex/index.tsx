@@ -12,7 +12,7 @@ import {
   createGates,
   DEFAULT_LIMITS,
   DEFAULT_STATE,
-  draftLayout,
+  layoutOf,
   GATE_COLS,
   gateCheck,
   gateSignature,
@@ -20,13 +20,12 @@ import {
   METHOD_VERSION,
   normalizeWell,
   pairBlanks,
-  parseLayout,
   parseState,
   parseTemplateText,
   SUMMARY_COLS,
   tableRows,
   templateFromPopulations,
-  templateFromXit,
+  readXit,
   templateParts,
   usePlateGates,
   WELL_COLS,
@@ -34,6 +33,7 @@ import {
   type Limits,
   type MacsplexState,
   type Role,
+  type Template,
 } from './compute';
 
 type Fs = PluginContext<MacsplexState>;
@@ -155,16 +155,28 @@ function TemplateCard({ fs, s, update }: { fs: Fs; s: MacsplexState; update: (p:
   const names = templateParts(s.template).beads.map((g) => g.name);
   const unknown = unknownBeadNames(names);
   const rectPops = pops.filter((p) => p.gate.type === 'rect' && !Object.values(s.beads).includes(p.id) && p.id !== s.singles);
-  const use = (t: ReturnType<typeof templateFromXit>) => {
+  const use = (t: Template | { error: string }) => {
     if ('error' in t) return fs.notify(`Template: ${t.error}.`, 'error');
     update({ template: t });
     fs.notify(`Template: ${t.gates.length - 1} bead gates from ${t.source}.`, 'success');
   };
+  // the experiment gives the gates and, with the FCS files, the plate layout (D1, D2)
+  const openXit = (name: string, bytes: Uint8Array) => {
+    const x = readXit(bytes, name);
+    if ('error' in x) return fs.notify(`Template: ${x.error}.`, 'error');
+    update({ template: x.template, tubes: x.tubes });
+    fs.notify(
+      `Template: ${x.template.gates.length - 1} bead gates from ${x.template.source}. ${
+        s.layoutText.trim() ? 'The edited plate layout is kept (use "Read from the names" to replace it).' : 'Plate layout read from the names.'
+      }`,
+      'success',
+    );
+  };
   return (
     <Card title="1. Template and reporter">
       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-        <OpenFile fs={fs} label="Open CytExpert .xit…" accept=".xit" onFile={(name, bytes) => use(templateFromXit(bytes, name))} />
-        <span className="hint">the experiment file with the bead gates (positions are read from it; nothing is uploaded)</span>
+        <OpenFile fs={fs} label="Open CytExpert .xit…" accept=".xit" onFile={openXit} />
+        <span className="hint">the experiment file: bead gates and plate layout are read from it (nothing is uploaded)</span>
       </div>
       <p className="hint">
         {s.template ? `Template: ${names.length} beads from ${s.template.source}.` : 'No template yet.'}
@@ -229,10 +241,11 @@ function TemplateCard({ fs, s, update }: { fs: Fs; s: MacsplexState; update: (p:
 
 const ROLE_OPTIONS: Role[] = ['sample', 'blank', 'unstained', 'sa_control', 'isotype_only', 'empty'];
 
-function LayoutCard({ fs, s, update }: { fs: Fs; s: MacsplexState; update: (p: Partial<MacsplexState>) => void }) {
-  const parsed = useMemo(() => parseLayout(s.layoutText), [s.layoutText]);
-  const rows = s.layoutText.trim() ? parsed.rows : [];
-  const [vol, setVol] = useState('120');
+function LayoutCard({ fs, s, revision, update }: { fs: Fs; s: MacsplexState; revision: number; update: (p: Partial<MacsplexState>) => void }) {
+  const lay = useMemo(() => layoutOf(fs, s), [fs, s, revision]);
+  const rows = lay?.rows ?? [];
+  const auto = lay?.source === 'names';
+  // a change by hand turns the automatic layout into an edited one
   const set = (next: LayoutRow[]) => update({ layoutText: layoutToCsv(next) });
   const edit = (i: number, p: Partial<LayoutRow>) => set(rows.map((r, k) => (k === i ? { ...r, ...p } : r)));
   const cell = (i: number, key: 'sample_id' | 'condition' | 'dose' | 'replicate_group' | 'blank_group', w = 110) => (
@@ -270,12 +283,21 @@ function LayoutCard({ fs, s, update }: { fs: Fs; s: MacsplexState; update: (p: P
       }
     >
       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-        <button className="btn sm" onClick={() => set(draftLayout(fs, Number(vol) || null))}>
-          Start from the loaded wells
+        <button className="btn sm" disabled={auto} onClick={() => update({ layoutText: '', tubes: s.tubes ?? [] })}>
+          Read from the names
         </button>
         <label className="hint" style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
           planned volume (µL)
-          <input className="inp" style={{ width: 60 }} value={vol} onChange={(e) => setVol(e.target.value)} />
+          <DraftInput
+            width={60}
+            label="planned volume"
+            value={s.plannedVolume === null ? '' : String(s.plannedVolume)}
+            onSave={(v) => {
+              const n = v.trim() === '' ? null : Number(v.replace(',', '.'));
+              if (n === null || Number.isFinite(n)) update({ plannedVolume: n, ...(auto || !rows.length ? {} : { layoutText: layoutToCsv(rows.map((r) => ({ ...r, planned_volume_uL: n }))) }) });
+              else fs.notify(`"${v}" is not a number.`, 'error');
+            }}
+          />
         </label>
         <button className="btn sm" disabled={!rows.length} onClick={() => set(pairBlanks(rows, 'column'))}>
           Pair with blanks in the same column
@@ -284,18 +306,23 @@ function LayoutCard({ fs, s, update }: { fs: Fs; s: MacsplexState; update: (p: P
           … in the same row
         </button>
         {rows.length > 0 && (
-          <button className="btn sm" onClick={() => update({ layoutText: '' })}>
+          <button className="btn sm" onClick={() => update({ layoutText: '', tubes: null })}>
             Clear
           </button>
         )}
       </div>
       <p className="hint">
-        {parsed.errors.length && s.layoutText.trim()
-          ? parsed.errors.join(' ')
+        {lay?.errors.length
+          ? lay.errors.join(' ')
           : rows.length
-            ? `${rows.length} wells. Check roles (blank = beads + buffer + detection reagent; unstained = sample without detection reagent), replicate groups and blank groups.`
-            : 'No layout: results show medians only. "Start from the loaded wells" makes a first version from the tube names to check and complete.'}
+            ? `${rows.length} wells, ${auto ? 'read from the names in the experiment (.xit) and the FCS files' : 'from a CSV or edited by hand'}. ${new Set(rows.filter((r) => r.role === 'blank').map((r) => r.blank_group)).size} blank group(s), ${new Set(rows.map((r) => r.replicate_group).filter(Boolean)).size} replicate group(s).`
+            : 'No layout: results show medians only. Open the CytExpert .xit (above) or a layout CSV, or read it from the names of the FCS files.'}
       </p>
+      {lay?.notes.map((n) => (
+        <p key={n} className="hint" style={{ color: 'var(--warn, #b45309)' }}>
+          {n}
+        </p>
+      ))}
       {rows.length > 0 && (
         <div className="tbl-wrap" style={{ maxHeight: 300, overflow: 'auto' }}>
           <table className="data">
@@ -325,10 +352,10 @@ function LayoutCard({ fs, s, update }: { fs: Fs; s: MacsplexState; update: (p: P
                       ))}
                     </select>
                   </td>
-                  <td>{cell(i, 'condition', 140)}</td>
+                  <td>{cell(i, 'condition', 230)}</td>
                   <td>{cell(i, 'dose', 60)}</td>
-                  <td>{cell(i, 'replicate_group', 150)}</td>
-                  <td>{cell(i, 'blank_group', 110)}</td>
+                  <td>{cell(i, 'replicate_group', 230)}</td>
+                  <td>{cell(i, 'blank_group', 260)}</td>
                   <td>{cell(i, 'sample_id', 80)}</td>
                   <td>
                     <DraftInput
@@ -515,7 +542,7 @@ function Page({ fs, revision }: PluginPageProps<MacsplexState>) {
   // everything read from fs depends on `revision`
   const res = useMemo(() => analyse(fs, s), [fs, s, revision]);
   const ok = !('error' in res);
-  const hasLayout = !!s.layoutText.trim();
+  const hasLayout = !!layoutOf(fs, s);
   // the export tables are built only when exporting (the gate check reads events of every well)
   const SHEETS = ['summary', 'beads', 'wells', 'blanks', 'gates', 'run'] as const;
   const sheet = (name: (typeof SHEETS)[number]) => {
@@ -536,7 +563,7 @@ function Page({ fs, revision }: PluginPageProps<MacsplexState>) {
         counts and other issues are highlighted, never removed.
       </p>
       <TemplateCard fs={fs} s={s} update={update} />
-      <LayoutCard fs={fs} s={s} update={update} />
+      <LayoutCard fs={fs} s={s} revision={revision} update={update} />
       <GatingCard fs={fs} s={s} revision={revision} update={update} />
       <Card
         title="4. Results"
@@ -622,7 +649,7 @@ const plugin: FlowStatePlugin<MacsplexState> = {
   apiVersion: PLUGIN_API_VERSION,
   id: 'macsplex',
   name: 'MACSPlex',
-  version: '0.2.0',
+  version: '0.3.0',
   description:
     'MACSPlex bead assays: gating from a CytExpert template in checked steps, blank subtraction, tetraspanin normalization, replicate summaries, QC flags.',
   author: 'Faeze',

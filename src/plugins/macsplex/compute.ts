@@ -1,12 +1,13 @@
-// MACSPlex plugin, calculations: method specification v1.1 (decisions D1 to D14, see README.md). Everything goes
+// MACSPlex plugin, calculations: method specification v1.4 (decisions D1 to D14, see README.md). Everything goes
 // through `fs`; no UI. The same rules are implemented in the Python reference (macsplex_ref); both must give the same
 // numbers on the same gates. Each rule names the decision it implements.
-import type { GateGeom, PluginContext } from '../api';
+import type { GateGeom, PluginContext, PluginSample } from '../api';
 import { pointInPolygon } from '../../core/gating';
 import { parseCytExpertXit } from '../../core/cytexpert';
 import { DEFAULT_REPORTER, ISOTYPES, SINGLES_NAME, TETRASPANINS } from './beads';
+import { layoutFromNames, readWellName, stainingsDiffer, type AutoLayout } from './names';
 
-export const METHOD_VERSION = '1.3';
+export const METHOD_VERSION = '1.4';
 export const STATE_VERSION = 1;
 
 // ------------------------------------------------------------------ state (saved with the workspace)
@@ -52,6 +53,13 @@ export const DEFAULT_LIMITS: Limits = {
   gateCheck: 0.1,
 };
 
+/** A tube of the CytExpert experiment: its name there, and what links it to its FCS file (keyword TBID, file name). */
+export interface TubeName {
+  uid: string;
+  name: string;
+  fileName: string;
+}
+
 export interface MacsplexState {
   version: 1;
   /** reporter channel, by name or marker label (D3) */
@@ -68,8 +76,12 @@ export interface MacsplexState {
   reference: string | null;
   /** D2 step 5 */
   confirmed: { at: string; signature: string } | null;
-  /** D1: the layout CSV as pasted */
+  /** D1: the layout CSV as opened or edited; '' = none, the automatic layout is used when `tubes` is set */
   layoutText: string;
+  /** D1 (v1.4): layout from the names; the tubes of the opened .xit (may be empty: names of the FCS files), null = off */
+  tubes: TubeName[] | null;
+  /** planned volume (µL) of the automatic layout, for the early-stop flag */
+  plannedVolume: number | null;
   /** D7: model B on/off */
   modelB: boolean;
   limits: Limits;
@@ -88,6 +100,8 @@ export const DEFAULT_STATE: MacsplexState = {
   reference: null,
   confirmed: null,
   layoutText: '',
+  tubes: null,
+  plannedVolume: 120,
   modelB: false,
   limits: DEFAULT_LIMITS,
 };
@@ -136,6 +150,8 @@ export function parseState(raw: unknown): MacsplexState | null {
     reference: typeof raw.reference === 'string' ? raw.reference : null,
     confirmed,
     layoutText: str(raw.layoutText, ''),
+    tubes: Array.isArray(raw.tubes) ? raw.tubes.filter(isObj).map((t) => ({ uid: str(t.uid, ''), name: str(t.name, ''), fileName: str(t.fileName, '') })) : null,
+    plannedVolume: raw.plannedVolume === null ? null : typeof raw.plannedVolume === 'number' && Number.isFinite(raw.plannedVolume) ? raw.plannedVolume : 120,
     modelB: raw.modelB === true,
     limits,
     ...(typeof raw.gateSource === 'string' ? { gateSource: raw.gateSource } : {}),
@@ -188,6 +204,12 @@ export function templateFromPopulations(fs: PluginContext<MacsplexState>, single
 
 /** The gates of a CytExpert experiment file (.xit) as a template: its top rectangle and the polygons under it. */
 export function templateFromXit(bytes: Uint8Array, fileName: string): Template | { error: string } {
+  const r = readXit(bytes, fileName);
+  return 'error' in r ? r : r.template;
+}
+
+/** The template and the tube names of a CytExpert experiment file (.xit), for the gates and the plate layout. */
+export function readXit(bytes: Uint8Array, fileName: string): { template: Template; tubes: TubeName[] } | { error: string } {
   let x;
   try {
     x = parseCytExpertXit(bytes);
@@ -198,7 +220,7 @@ export function templateFromXit(bytes: Uint8Array, fileName: string): Template |
   if (!top) return { error: 'the experiment has no top-level rectangle gate (single beads)' };
   const beads = x.gates.filter((g) => g.parent === top.uid && g.shape === 'polygon');
   if (!beads.length) return { error: 'no polygon gates under the single-bead rectangle' };
-  return {
+  const template: Template = {
     source: `${fileName} (${beads.length} beads)`,
     gates: [
       { name: SINGLES_NAME, parent: null, x: top.x, y: top.y, kind: 'rect', points: top.points.map((p) => [p[0], p[1]] as [number, number]) },
@@ -212,6 +234,7 @@ export function templateFromXit(bytes: Uint8Array, fileName: string): Template |
       })),
     ],
   };
+  return { template, tubes: x.tubes.map((t) => ({ uid: t.uid, name: t.name, fileName: t.fileName })) };
 }
 
 // ------------------------------------------------------------------ layout (D1)
@@ -315,40 +338,34 @@ const wellRowCol = (w: string) => {
   return m ? { row: m[1], col: Number(m[2]) } : null;
 };
 
-/**
- * A starting layout from the loaded samples, to be checked and completed by the user: one row per well ($SMNO),
- * condition = the tube name without its well, role "blank" when the name says beads only / blank / buffer, replicates
- * = same name in the same plate column. Blank groups are left empty (see pairBlanks).
- */
-export function draftLayout(fs: PluginContext<MacsplexState>, plannedVolume: number | null = null): LayoutRow[] {
-  const rows: LayoutRow[] = [];
-  for (const s of fs.samples()) {
-    const well = normalizeWell(s.keywords['$SMNO'] ?? s.well ?? '');
-    if (!well || rows.some((r) => r.well === well)) continue;
-    const name = (s.keywords['$TBNM'] ?? s.name).trim();
-    const condition =
-      name
-        .replace(new RegExp(`[-_ ]*${well}$`, 'i'), '')
-        .replace(/[-_ ]*[A-P]0?\d{1,2}$/, '')
-        .trim() || name;
-    const rc = wellRowCol(well);
-    rows.push({
-      well,
-      role: /beads?\s*-?only|blank|buffer/i.test(name) ? 'blank' : 'sample',
-      sample_id: '',
-      condition,
-      dose: '',
-      replicate_group: rc ? `${condition} | col ${rc.col}` : condition,
-      blank_group: '',
-      planned_volume_uL: plannedVolume,
-      failed: false,
-    });
-  }
-  const order = (w: string) => {
-    const rc = wellRowCol(w);
-    return rc ? rc.col * 100 + rc.row.charCodeAt(0) : 1e9;
-  };
-  return rows.sort((a, b) => order(a.well) - order(b.well));
+const baseName = (f: string) =>
+  f
+    .replace(/\.fcs$/i, '')
+    .trim()
+    .toLowerCase();
+
+/** The names a sample is known by, best first: its tube in the .xit, the FCS tube name (TBNM), the file, the sample. */
+function namesOf(s: PluginSample, tubes: TubeName[]): string[] {
+  const tbid = s.keywords['TBID'];
+  const t = tubes.find((x) => !!tbid && x.uid === tbid) ?? tubes.find((x) => !!x.fileName && baseName(x.fileName) === baseName(s.fileName));
+  return [t?.name, s.keywords['TBNM'], s.keywords['$TBNM'], s.fileName, s.name].filter((x): x is string => !!x?.trim());
+}
+
+/** The plate layout read from the names of the loaded wells (D1, v1.4; rules in names.ts). */
+export function autoLayout(fs: PluginContext<MacsplexState>, st: Pick<MacsplexState, 'tubes' | 'plannedVolume'>): AutoLayout {
+  const wells = fs
+    .samples()
+    .map((s) => ({ well: normalizeWell(s.keywords['$SMNO'] ?? ''), names: namesOf(s, st.tubes ?? []) }))
+    .filter((w, i, all) => w.well && all.findIndex((x) => x.well === w.well) === i);
+  return layoutFromNames(wells, st.plannedVolume, pairBlanks);
+}
+
+/** The layout in use: the opened or edited CSV, else the automatic one; null when there is none. */
+export function layoutOf(fs: PluginContext<MacsplexState>, st: MacsplexState): { rows: LayoutRow[]; errors: string[]; notes: string[]; source: 'csv' | 'names' } | null {
+  if (st.layoutText.trim()) return { ...parseLayout(st.layoutText), notes: [], source: 'csv' };
+  if (!st.tubes) return null;
+  const a = autoLayout(fs, st);
+  return a.rows.length ? { ...a, errors: [], source: 'names' } : null;
 }
 
 /**
@@ -375,7 +392,12 @@ export function pairBlanks(rows: LayoutRow[], by: 'column' | 'row'): LayoutRow[]
     line.forEach((w, k) => {
       if (out[w.i].role !== 'blank') return;
       const prev = line[k - 1];
-      const joins = prev && out[prev.i].role === 'blank' && w.pos - prev.pos === 1;
+      // neighbouring blanks form one group, but not blanks of different stainings
+      const joins =
+        prev &&
+        out[prev.i].role === 'blank' &&
+        w.pos - prev.pos === 1 &&
+        !stainingsDiffer(readWellName([out[prev.i].condition], out[prev.i].well), readWellName([out[w.i].condition], out[w.i].well));
       if (!joins) groups.push({ start: k, name: `blank ${key} ${out[w.i].well}` });
       out[w.i].blank_group = groups[groups.length - 1].name;
     });
@@ -586,7 +608,8 @@ export function analyse(fs: PluginContext<MacsplexState>, st: MacsplexState): Re
   if (!beads.length) return { error: 'No bead gates yet (Gating).' };
   const notes: string[] = [];
   let layout: LayoutRow[];
-  if (!st.layoutText.trim()) {
+  const lo = layoutOf(fs, st);
+  if (!lo) {
     // no layout yet: every well as a sample without blank, so medians, events and CIs are shown (no corrections)
     layout = fs.samples().map((s) => ({
       well: normalizeWell(s.keywords['$SMNO'] ?? '') || s.name,
@@ -601,16 +624,16 @@ export function analyse(fs: PluginContext<MacsplexState>, st: MacsplexState): Re
     }));
     notes.push('No plate layout yet: medians, events and CIs only; no blank subtraction, normalization or replicate summary.');
   } else {
-    const p = parseLayout(st.layoutText);
-    if (p.errors.length) return { error: p.errors.join(' ') };
-    layout = p.rows;
+    if (lo.errors.length) return { error: lo.errors.join(' ') };
+    layout = lo.rows;
+    notes.push(...lo.notes);
   }
 
   // D1: wells by $SMNO
   const samples = fs.samples();
   const byWell = new Map<string, (typeof samples)[number]>();
   for (const s of samples) {
-    const w = normalizeWell(s.keywords['$SMNO'] ?? '') || (st.layoutText.trim() ? '' : s.name);
+    const w = normalizeWell(s.keywords['$SMNO'] ?? '') || (lo ? '' : s.name);
     if (!w) continue;
     if (byWell.has(w)) return { error: `Two samples for well ${w} ($SMNO).` };
     byWell.set(w, s);
@@ -622,6 +645,16 @@ export function analyse(fs: PluginContext<MacsplexState>, st: MacsplexState): Re
   const notLoaded = layout.filter((r) => !byWell.get(r.well)!.loaded).map((r) => r.well);
   const lay = new Map(layout.map((r) => [r.well, r]));
   const wellsInOrder = [...byWell.keys()];
+  // v1.4: samples without a blank, and samples whose blank names another staining (e.g. in an edited layout)
+  const nameOf = new Map([...byWell].map(([w, s]) => [w, readWellName(namesOf(s, st.tubes ?? []), w)]));
+  const noBlank = new Set(lo ? layout.filter((r) => r.role === 'sample' && !r.blank_group).map((r) => r.well) : []);
+  const otherStain = new Set(
+    layout
+      .filter((r) => r.role === 'sample' && r.blank_group)
+      .filter((r) => layout.some((b) => b.role === 'blank' && b.blank_group === r.blank_group && stainingsDiffer(nameOf.get(r.well)!, nameOf.get(b.well)!)))
+      .map((r) => r.well),
+  );
+  if (otherStain.size) notes.push(`The blank has another staining than the sample (by their names): ${[...otherStain].join(', ')}.`);
   const own = ownGates(fs, st);
 
   // per well x bead: events, median (fs.stat), CI (fs.events)  (D3, D13)
@@ -750,6 +783,8 @@ export function analyse(fs: PluginContext<MacsplexState>, st: MacsplexState): Re
         [singles > 0 && assigned / singles < L.lowAssignment, 'low_assignment'],
         [isoNeg, 'negative_isotype'],
         [ownAny, 'own_gate'],
+        [noBlank.has(w), 'no_blank'],
+        [otherStain.has(w), 'blank_staining'],
       ),
     };
   });
@@ -831,6 +866,8 @@ export function analyse(fs: PluginContext<MacsplexState>, st: MacsplexState): Re
     wells: W.length,
     beads: beads.length,
     order_rho: rho,
+    layout_source: !lo ? 'none' : lo.source === 'csv' ? 'CSV or edited' : 'names of the experiment (.xit) and FCS files',
+    layout_notes: lo?.notes.join(' ') ?? '',
     plate_flags: flags(
       [Number.isFinite(rho) && rho < L.orderRho, 'order_trend'],
       [st.mode === 'template', 'gates_template'],

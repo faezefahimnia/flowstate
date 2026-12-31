@@ -7,6 +7,7 @@ import { emptyWorkspace, type Population, type Workspace } from '../src/core/mod
 import { channelStats } from '../src/core/stats';
 import { mapChannelName } from '../src/core/matrixio';
 import { cytExpertXitPopulations, parseCytExpertXit, splitPolygon, type XitContent, type XitGate } from '../src/core/cytexpert';
+import { readXit } from '../src/plugins/macsplex/compute';
 import { buildFcs } from './fcsBuilder';
 
 // ------------------------------------------------------------------ a minimal MS-NRBF writer for synthetic .xit files
@@ -591,4 +592,13 @@ describe.skipIf(!HAVE_REAL)('real CytExpert experiment (opt-in: CYTEXPERT_TESTDA
     expect(medBad).toBe(0);
     expect(parentBad).toBe(0);
   }, 300000);
+});
+
+describe('MACSPlex: template and tube names of a .xit', () => {
+  it('gives the bead gates and the tubes for the plate layout', () => {
+    const r = readXit(syntheticXit(), 'plate.xit');
+    if ('error' in r) throw new Error(r.error);
+    expect(r.template.gates.map((g) => g.name)).toEqual(['Single beads', 'Bead A', 'Bead B']);
+    expect(r.tubes).toEqual(TUBES.map((t) => ({ uid: t.uid, name: t.name, fileName: t.file })));
+  });
 });
