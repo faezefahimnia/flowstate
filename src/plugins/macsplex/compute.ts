@@ -1,4 +1,4 @@
-// MACSPlex plugin, calculations: method specification v1.4 (decisions D1 to D14, see README.md). Everything goes
+// MACSPlex plugin, calculations: method specification v1.5 (decisions D1 to D14, see README.md). Everything goes
 // through `fs`; no UI. The same rules are implemented in the Python reference (macsplex_ref); both must give the same
 // numbers on the same gates. Each rule names the decision it implements.
 import type { GateGeom, PluginContext, PluginSample } from '../api';
@@ -7,7 +7,7 @@ import { parseCytExpertXit } from '../../core/cytexpert';
 import { DEFAULT_REPORTER, ISOTYPES, SINGLES_NAME, TETRASPANINS } from './beads';
 import { layoutFromNames, readWellName, stainingsDiffer, type AutoLayout } from './names';
 
-export const METHOD_VERSION = '1.4';
+export const METHOD_VERSION = '1.5';
 export const STATE_VERSION = 1;
 
 // ------------------------------------------------------------------ state (saved with the workspace)
@@ -80,6 +80,8 @@ export interface MacsplexState {
   layoutText: string;
   /** D1 (v1.4): layout from the names; the tubes of the opened .xit (may be empty: names of the FCS files), null = off */
   tubes: TubeName[] | null;
+  /** D1 (v1.5): donor labels used in the names besides the built-in ones ("HC, MI") */
+  donorLabels: string;
   /** planned volume (µL) of the automatic layout, for the early-stop flag */
   plannedVolume: number | null;
   /** D7: model B on/off */
@@ -101,6 +103,7 @@ export const DEFAULT_STATE: MacsplexState = {
   confirmed: null,
   layoutText: '',
   tubes: null,
+  donorLabels: '',
   plannedVolume: 120,
   modelB: false,
   limits: DEFAULT_LIMITS,
@@ -151,6 +154,7 @@ export function parseState(raw: unknown): MacsplexState | null {
     confirmed,
     layoutText: str(raw.layoutText, ''),
     tubes: Array.isArray(raw.tubes) ? raw.tubes.filter(isObj).map((t) => ({ uid: str(t.uid, ''), name: str(t.name, ''), fileName: str(t.fileName, '') })) : null,
+    donorLabels: str(raw.donorLabels, ''),
     plannedVolume: raw.plannedVolume === null ? null : typeof raw.plannedVolume === 'number' && Number.isFinite(raw.plannedVolume) ? raw.plannedVolume : 120,
     modelB: raw.modelB === true,
     limits,
@@ -250,6 +254,8 @@ export interface LayoutRow {
   blank_group: string;
   planned_volume_uL: number | null;
   failed: boolean;
+  /** biological replicate (v1.5); '' = not given */
+  donor: string;
 }
 
 /** "A01", " a1" -> "A1"; anything else stripped. */
@@ -313,12 +319,13 @@ export function parseLayout(text: string): { rows: LayoutRow[]; errors: string[]
       blank_group: get('blank_group'),
       planned_volume_uL: Number.isFinite(pv) ? pv : null,
       failed: ['1', 'yes', 'true', 'x'].includes(get('failed').toLowerCase()),
+      donor: get('donor'),
     });
   });
   return { rows, errors };
 }
 
-const LAYOUT_HEAD = ['well', 'role', 'sample_id', 'condition', 'dose', 'replicate_group', 'blank_group', 'planned_volume_uL', 'failed'];
+const LAYOUT_HEAD = ['well', 'role', 'sample_id', 'condition', 'dose', 'replicate_group', 'blank_group', 'planned_volume_uL', 'failed', 'donor'];
 
 /** Layout rows as CSV text (the form that is saved and shared with the Python reference). */
 export function layoutToCsv(rows: LayoutRow[]): string {
@@ -326,7 +333,7 @@ export function layoutToCsv(rows: LayoutRow[]): string {
   return [
     LAYOUT_HEAD.join(','),
     ...rows.map((r) =>
-      [r.well, r.role, r.sample_id, r.condition, r.dose, r.replicate_group, r.blank_group, r.planned_volume_uL ?? '', r.failed ? 'yes' : '']
+      [r.well, r.role, r.sample_id, r.condition, r.dose, r.replicate_group, r.blank_group, r.planned_volume_uL ?? '', r.failed ? 'yes' : '', r.donor]
         .map((v) => q(String(v)))
         .join(','),
     ),
@@ -352,12 +359,12 @@ function namesOf(s: PluginSample, tubes: TubeName[]): string[] {
 }
 
 /** The plate layout read from the names of the loaded wells (D1, v1.4; rules in names.ts). */
-export function autoLayout(fs: PluginContext<MacsplexState>, st: Pick<MacsplexState, 'tubes' | 'plannedVolume'>): AutoLayout {
+export function autoLayout(fs: PluginContext<MacsplexState>, st: Pick<MacsplexState, 'tubes' | 'plannedVolume' | 'donorLabels'>): AutoLayout {
   const wells = fs
     .samples()
     .map((s) => ({ well: normalizeWell(s.keywords['$SMNO'] ?? ''), names: namesOf(s, st.tubes ?? []) }))
     .filter((w, i, all) => w.well && all.findIndex((x) => x.well === w.well) === i);
-  return layoutFromNames(wells, st.plannedVolume, pairBlanks);
+  return layoutFromNames(wells, st.plannedVolume, pairBlanks, st.donorLabels);
 }
 
 /** The layout in use: the opened or edited CSV, else the automatic one; null when there is none. */
@@ -550,6 +557,8 @@ export interface BeadRow {
 
 export interface SummaryRow {
   group: string;
+  donor: string;
+  condition: string;
   bead: string;
   n: number;
   mean_A: number;
@@ -558,6 +567,24 @@ export interface SummaryRow {
   mean_B: number;
   mean_normalized: number;
   min_events: number;
+  flags: string;
+}
+
+/** One condition and bead over the donors (v1.5): every donor counts once, with the mean of its wells. */
+export interface DonorRow {
+  condition: string;
+  dose: string;
+  bead: string;
+  n_donors: number;
+  mean_A: number;
+  sd_A: number;
+  cv_A: number;
+  /** donors with a normalized value */
+  n_normalized: number;
+  mean_normalized: number;
+  sd_normalized: number;
+  /** "D1=120.5 (3 wells)" per donor */
+  donors: string;
   flags: string;
 }
 
@@ -575,6 +602,7 @@ export interface Results {
   wells: WellRow[];
   beads: BeadRow[];
   summary: SummaryRow[];
+  donors: DonorRow[];
   blanks: BlankRow[];
   run: Record<string, string | number>;
   notes: string[];
@@ -621,6 +649,7 @@ export function analyse(fs: PluginContext<MacsplexState>, st: MacsplexState): Re
       blank_group: '',
       planned_volume_uL: null,
       failed: false,
+      donor: '',
     }));
     notes.push('No plate layout yet: medians, events and CIs only; no blank subtraction, normalization or replicate summary.');
   } else {
@@ -820,8 +849,12 @@ export function analyse(fs: PluginContext<MacsplexState>, st: MacsplexState): Re
     const m = mean(a);
     const sd = n >= 2 ? sd1(a) : NaN;
     const cv = n >= 2 && m !== 0 ? sd / Math.abs(m) : NaN;
+    const rows = d.map((x) => lay.get(x.well)!);
+    const one = (v: string[]) => [...new Set(v)].join(' / ');
     S.push({
       group: g,
+      donor: one(rows.map((r) => r.donor)),
+      condition: one(rows.map((r) => r.condition)),
       bead: b,
       n,
       mean_A: m,
@@ -836,6 +869,53 @@ export function analyse(fs: PluginContext<MacsplexState>, st: MacsplexState): Re
         [d.some((x) => x.events < L.veryLowEvents), 'very_low_events'],
         [d.some((x) => x.events >= L.veryLowEvents && x.events < L.lowEvents), 'low_events'],
         [m < 0, 'below_background'],
+        [new Set(rows.map((r) => r.donor)).size > 1, 'several_donors'],
+      ),
+    });
+  }
+  // v1.5: over donors. First the mean of each donor's wells, then mean, SD (n - 1) and CV of the donor means; the same
+  // wells as in the replicate summary
+  const DN: DonorRow[] = [];
+  const byCond = new Map<string, Map<string, BeadRow[]>>();
+  const condKey = (r: LayoutRow) => r.condition.toLowerCase().split(/[^\p{L}\p{N}+]+/u).filter(Boolean).join(' ');
+  const condName = new Map<string, string>();
+  for (const x of B) {
+    const r = lay.get(x.well)!;
+    if (x.role !== 'sample' || r.failed || x.events === 0 || !r.donor || !Number.isFinite(x.model_A)) continue;
+    const c = `${condKey(r)}\u0000${r.dose}`;
+    if (!condName.has(c)) condName.set(c, r.condition);
+    const k = `${c}\u0000${x.bead}`;
+    if (!byCond.has(k)) byCond.set(k, new Map());
+    const m = byCond.get(k)!;
+    m.set(r.donor, [...(m.get(r.donor) ?? []), x]);
+  }
+  for (const [k, m] of byCond) {
+    const [c, dose, b] = k.split('\u0000');
+    const ids = [...m.keys()].sort((a, z) => a.localeCompare(z, 'en', { numeric: true }));
+    const a = ids.map((d) => mean(m.get(d)!.map((x) => x.model_A)));
+    const nn = ids.map((d) => mean(m.get(d)!.map((x) => x.normalized).filter(Number.isFinite))).filter(Number.isFinite);
+    const n = a.length;
+    const M = mean(a);
+    const sd = n >= 2 ? sd1(a) : NaN;
+    const all = ids.flatMap((d) => m.get(d)!);
+    DN.push({
+      condition: condName.get(`${c}\u0000${dose}`)!,
+      dose,
+      bead: b,
+      n_donors: n,
+      mean_A: M,
+      sd_A: sd,
+      cv_A: n >= 2 && M !== 0 ? sd / Math.abs(M) : NaN,
+      n_normalized: nn.length,
+      mean_normalized: mean(nn),
+      sd_normalized: nn.length >= 2 ? sd1(nn) : NaN,
+      donors: ids.map((d, i) => `${d}=${Number(a[i].toPrecision(6))} (${m.get(d)!.length} well${m.get(d)!.length > 1 ? 's' : ''})`).join('; '),
+      flags: flags(
+        [n < 3, 'n_donors_lt_3'],
+        [new Set(ids.map((d) => m.get(d)!.length)).size > 1, 'unequal_wells'],
+        [all.some((x) => otherStain.has(x.well)), 'blank_staining'],
+        [all.some((x) => x.events < L.veryLowEvents), 'very_low_events'],
+        [M < 0, 'below_background'],
       ),
     });
   }
@@ -867,6 +947,8 @@ export function analyse(fs: PluginContext<MacsplexState>, st: MacsplexState): Re
     beads: beads.length,
     order_rho: rho,
     layout_source: !lo ? 'none' : lo.source === 'csv' ? 'CSV or edited' : 'names of the experiment (.xit) and FCS files',
+    donors: [...new Set(layout.map((r) => r.donor).filter(Boolean))].sort((a, z) => a.localeCompare(z, 'en', { numeric: true })).join(', '),
+    donor_labels: st.donorLabels,
     layout_notes: lo?.notes.join(' ') ?? '',
     plate_flags: flags(
       [Number.isFinite(rho) && rho < L.orderRho, 'order_trend'],
@@ -878,7 +960,7 @@ export function analyse(fs: PluginContext<MacsplexState>, st: MacsplexState): Re
     setting_reporter: st.reporter,
     setting_modelB: st.modelB ? 'on' : 'off',
   };
-  return { wells: W, beads: B, summary: S, blanks: BL, run, notes };
+  return { wells: W, beads: B, summary: S, donors: DN, blanks: BL, run, notes };
 }
 
 // ------------------------------------------------------------------ gating in steps (D2)
@@ -1193,7 +1275,21 @@ export const BEAD_COLS: (keyof BeadRow)[] = [
   'normalized',
   'flags',
 ];
-export const SUMMARY_COLS: (keyof SummaryRow)[] = ['group', 'bead', 'n', 'mean_A', 'sd_A', 'cv_A', 'mean_B', 'mean_normalized', 'min_events', 'flags'];
+export const SUMMARY_COLS: (keyof SummaryRow)[] = ['group', 'donor', 'condition', 'bead', 'n', 'mean_A', 'sd_A', 'cv_A', 'mean_B', 'mean_normalized', 'min_events', 'flags'];
+export const DONOR_COLS: (keyof DonorRow)[] = [
+  'condition',
+  'dose',
+  'bead',
+  'n_donors',
+  'mean_A',
+  'sd_A',
+  'cv_A',
+  'n_normalized',
+  'mean_normalized',
+  'sd_normalized',
+  'donors',
+  'flags',
+];
 export const BLANK_COLS: (keyof BlankRow)[] = ['blank_group', 'bead', 'blank_mean', 'blank_sd', 'n', 'blank_cv', 'flags'];
 export const GATE_COLS: (keyof GateCheckRow)[] = [
   'bead',

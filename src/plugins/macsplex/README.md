@@ -1,11 +1,11 @@
 # MACSPlex Exosome plugin
 
 Analysis of the MACSPlex Exosome Kit (human; 37 marker capture beads and 2 isotype control beads) in FlowState,
-following a fixed, versioned method (method specification v1.4, decisions D1 to D14). A Python reference implementation
+following a fixed, versioned method (method specification v1.5, decisions D1 to D14). A Python reference implementation
 of the same method (`macsplex_ref`, kept outside this repository) gives identical numbers on the same gates; the plugin
 was checked against it (method v1.3) on synthetic files (tests/macsplex.test.ts, the same hand-computed values as the reference's
-tests) and on real experiments (results not in this repository). The automatic layout of v1.4 changes no formula; the
-reference takes it as the layout CSV saved by the plugin.
+tests) and on real experiments (results not in this repository). The automatic layout (v1.4) and the donor table (v1.5) change
+no earlier formula; the donor table and the CSV column `donor` have not been checked against the reference.
 
 ## Steps
 
@@ -19,12 +19,17 @@ reference takes it as the layout CSV saved by the plugin.
      blank, flag `no_blank` and a note, never a guess;
    - blanks that name no staining: used for all when the plate has one staining, else paired by position with a note,
      and only if each blank group then serves one staining;
-   - replicates: wells with the same name ("rep1", "rep2" ignored); a name used in several columns with 2 or more wells
+   - donor (v1.5): "Donor 1", "D1", "Spender 1", "HD1", "Healthy donor 1", "Patient 1", "Pat1", "Subject 1", "Proband 1",
+     or your own labels ("HC, MI" for HC1, MI1), which go first. A written-out label goes before a short one ("donor 1 D7":
+     donor 1). HD, patient and own labels (two or more) stay part of `condition`, so groups of donors are not pooled.
+     "D4" in well D4 is a donor when the other names do not carry their wells. Several donors in one name: none, with a
+     note. A blank that names a donor is used only for that donor;
+   - replicates: wells with the same name and donor ("rep1", "rep2" ignored); a name used in several columns with 2 or more wells
      each is split by column. Names that differ in a bare last number stay apart, with a note.
 
    A layout CSV or a change in the table replaces it ("Read from the names" goes back). A sample whose blank names
    another staining is flagged `blank_staining`. `run` records the source of the layout and its notes. CSV
-   columns: `well, role, sample_id, condition, dose, replicate_group, blank_group, planned_volume_uL, failed`. Roles: sample, blank (beads + buffer + detection reagent), unstained,
+   columns: `well, role, sample_id, condition, dose, replicate_group, blank_group, planned_volume_uL, failed, donor`. Roles: sample, blank (beads + buffer + detection reagent), unstained,
    sa_control, isotype_only, empty. Each sample is matched to its well by the FCS keyword `$SMNO`.
 2. **Gates in checked steps (D2).** One gate set for the whole plate:
    1. template: the bead positions of a CytExpert experiment (gates imported from its .xit, or a template pasted as
@@ -56,6 +61,9 @@ reference takes it as the layout CSV saved by the plugin.
    when one of them has no events or the mean is not positive.
 6. **Replicates (D10).** Mean, SD (n - 1), CV and n of model A per replicate group and bead; n is the number of values
    used; only failed wells (empty gate, `failed` in the layout) are left out.
+   **Donors (v1.5):** per `condition`, `dose` and bead, first the mean of each donor's wells, then mean, SD (n - 1) and CV of
+   these donor means, so that n is the number of donors and not of wells (sheet `donors`; flags `n_donors_lt_3`,
+   `unequal_wells`). No test is computed.
 7. **No detection call (D12).** Values are continuous; a value near 0 is not evidence that a marker is absent (the
    beads-only blank does not remove EVs binding non-specifically to capture beads).
 8. **Flags (D4, D5, D11, D14), which never change or remove a value.** Bead: `empty_gate`, `very_low_events` (< 20),
@@ -67,7 +75,7 @@ reference takes it as the layout CSV saved by the plugin.
    out; `$BTIM` fractions: `.cc` hundredths, `:tt` sixtieths), `gates_template`, `own_gate`. Well: also `no_volume`
    (no `$VOL`, so `early_stop` cannot be checked) and `own_gate`. All limits are
    adjustable; those marked provisional in the specification are not yet validated.
-9. **Export.** `summary`, `beads`, `wells`, `blanks`, `gates`, `run` as CSV or one Excel workbook; values unrounded.
+9. **Export.** `donors`, `summary`, `beads`, `wells`, `blanks`, `gates`, `run` as CSV or one Excel workbook; values unrounded.
 
 ## Why `fs.events` is used
 

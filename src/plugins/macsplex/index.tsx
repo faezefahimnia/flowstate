@@ -12,6 +12,7 @@ import {
   createGates,
   DEFAULT_LIMITS,
   DEFAULT_STATE,
+  DONOR_COLS,
   layoutOf,
   GATE_COLS,
   gateCheck,
@@ -245,10 +246,11 @@ function LayoutCard({ fs, s, revision, update }: { fs: Fs; s: MacsplexState; rev
   const lay = useMemo(() => layoutOf(fs, s), [fs, s, revision]);
   const rows = lay?.rows ?? [];
   const auto = lay?.source === 'names';
+  const donors = [...new Set(rows.map((r) => r.donor).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'en', { numeric: true }));
   // a change by hand turns the automatic layout into an edited one
   const set = (next: LayoutRow[]) => update({ layoutText: layoutToCsv(next) });
   const edit = (i: number, p: Partial<LayoutRow>) => set(rows.map((r, k) => (k === i ? { ...r, ...p } : r)));
-  const cell = (i: number, key: 'sample_id' | 'condition' | 'dose' | 'replicate_group' | 'blank_group', w = 110) => (
+  const cell = (i: number, key: 'donor' | 'sample_id' | 'condition' | 'dose' | 'replicate_group' | 'blank_group', w = 110) => (
     <DraftInput width={w} label={`${rows[i].well} ${key}`} value={rows[i][key]} onSave={(v) => edit(i, { [key]: v.trim() })} />
   );
   return (
@@ -262,7 +264,7 @@ function LayoutCard({ fs, s, revision, update }: { fs: Fs; s: MacsplexState; rev
             disabled={!rows.length}
             onClick={() =>
               void fs.saveCsv('macsplex-layout', [
-                ['well', 'role', 'sample_id', 'condition', 'dose', 'replicate_group', 'blank_group', 'planned_volume_uL', 'failed'],
+                ['well', 'role', 'sample_id', 'condition', 'dose', 'replicate_group', 'blank_group', 'planned_volume_uL', 'failed', 'donor'],
                 ...rows.map((r) => [
                   r.well,
                   r.role,
@@ -273,6 +275,7 @@ function LayoutCard({ fs, s, revision, update }: { fs: Fs; s: MacsplexState; rev
                   r.blank_group,
                   r.planned_volume_uL,
                   r.failed ? 'yes' : '',
+                  r.donor,
                 ]),
               ])
             }
@@ -299,6 +302,10 @@ function LayoutCard({ fs, s, revision, update }: { fs: Fs; s: MacsplexState; rev
             }}
           />
         </label>
+        <label className="hint" style={{ display: 'flex', gap: 4, alignItems: 'center' }} title='Built in: "Donor 1", "D1", "HD1", "Healthy donor 1", "Patient 1", "Pat1", "Subject 1". Add the labels you use, e.g. "HC, MI" for HC1, HC2, MI1.'>
+          own donor labels
+          <DraftInput width={90} label="own donor labels" value={s.donorLabels} onSave={(v) => update({ donorLabels: v.trim() })} />
+        </label>
         <button className="btn sm" disabled={!rows.length} onClick={() => set(pairBlanks(rows, 'column'))}>
           Pair with blanks in the same column
         </button>
@@ -315,7 +322,7 @@ function LayoutCard({ fs, s, revision, update }: { fs: Fs; s: MacsplexState; rev
         {lay?.errors.length
           ? lay.errors.join(' ')
           : rows.length
-            ? `${rows.length} wells, ${auto ? 'read from the names in the experiment (.xit) and the FCS files' : 'from a CSV or edited by hand'}. ${new Set(rows.filter((r) => r.role === 'blank').map((r) => r.blank_group)).size} blank group(s), ${new Set(rows.map((r) => r.replicate_group).filter(Boolean)).size} replicate group(s).`
+            ? `${rows.length} wells, ${auto ? 'read from the names in the experiment (.xit) and the FCS files' : 'from a CSV or edited by hand'}. ${new Set(rows.filter((r) => r.role === 'blank').map((r) => r.blank_group)).size} blank group(s), ${new Set(rows.map((r) => r.replicate_group).filter(Boolean)).size} replicate group(s). ${donors.length ? `${donors.length} donor(s): ${donors.join(', ')}.` : 'No donors in the names ("Donor 1", "D1", "HD1", "Patient 1", or your own labels).'}`
             : 'No layout: results show medians only. Open the CytExpert .xit (above) or a layout CSV, or read it from the names of the FCS files.'}
       </p>
       {lay?.notes.map((n) => (
@@ -328,7 +335,7 @@ function LayoutCard({ fs, s, revision, update }: { fs: Fs; s: MacsplexState; rev
           <table className="data">
             <thead>
               <tr>
-                {['well', 'role', 'condition', 'dose', 'replicate_group', 'blank_group', 'sample_id', 'µL', 'failed'].map((h) => (
+                {['well', 'role', 'donor', 'condition', 'dose', 'replicate_group', 'blank_group', 'sample_id', 'µL', 'failed'].map((h) => (
                   <th key={h} className={h === 'well' ? 'left' : undefined}>
                     {h}
                   </th>
@@ -352,6 +359,7 @@ function LayoutCard({ fs, s, revision, update }: { fs: Fs; s: MacsplexState; rev
                       ))}
                     </select>
                   </td>
+                  <td>{cell(i, 'donor', 70)}</td>
                   <td>{cell(i, 'condition', 230)}</td>
                   <td>{cell(i, 'dose', 60)}</td>
                   <td>{cell(i, 'replicate_group', 230)}</td>
@@ -544,9 +552,10 @@ function Page({ fs, revision }: PluginPageProps<MacsplexState>) {
   const ok = !('error' in res);
   const hasLayout = !!layoutOf(fs, s);
   // the export tables are built only when exporting (the gate check reads events of every well)
-  const SHEETS = ['summary', 'beads', 'wells', 'blanks', 'gates', 'run'] as const;
+  const SHEETS = ['donors', 'summary', 'beads', 'wells', 'blanks', 'gates', 'run'] as const;
   const sheet = (name: (typeof SHEETS)[number]) => {
     if ('error' in res) return [];
+    if (name === 'donors') return tableRows(res.donors, DONOR_COLS);
     if (name === 'summary') return tableRows(res.summary, SUMMARY_COLS);
     if (name === 'beads') return tableRows(res.beads, BEAD_COLS);
     if (name === 'wells') return tableRows(res.wells, WELL_COLS);
@@ -624,9 +633,15 @@ function Page({ fs, revision }: PluginPageProps<MacsplexState>) {
                 {n}
               </p>
             ))}
+            {res.donors.length > 0 && (
+              <>
+                <b>Donors: each donor counts once (mean of its wells); mean_A, SD, CV over donors, n = donors</b>
+                <Table rows={tableRows(res.donors, DONOR_COLS)} maxHeight={360} />
+              </>
+            )}
             {hasLayout && (
               <>
-                <b>Replicate groups: mean of blank-subtracted values (mean_A), SD, CV, n; normalized mean</b>
+                <b>Replicate groups (technical replicates): mean of blank-subtracted values (mean_A), SD, CV, n; normalized mean</b>
                 <Table rows={tableRows(res.summary, SUMMARY_COLS)} />
               </>
             )}
@@ -649,7 +664,7 @@ const plugin: FlowStatePlugin<MacsplexState> = {
   apiVersion: PLUGIN_API_VERSION,
   id: 'macsplex',
   name: 'MACSPlex',
-  version: '0.3.0',
+  version: '0.4.0',
   description:
     'MACSPlex bead assays: gating from a CytExpert template in checked steps, blank subtraction, tetraspanin normalization, replicate summaries, QC flags.',
   author: 'Faeze',

@@ -1,4 +1,4 @@
-// MACSPlex plugin: the plate layout read from the tube names of the .xit and the FCS files (method v1.4).
+// MACSPlex plugin: the plate layout read from the tube names of the .xit and the FCS files (method v1.4), donors (v1.5).
 // Synthetic names and data only.
 import { engine } from '../src/core/engine';
 import { writeFcs } from '../src/core/fcs';
@@ -9,11 +9,12 @@ import { analyse, createGates, DEFAULT_STATE, layoutOf, layoutToCsv, pairBlanks,
 import { layoutFromNames, readWellName, withoutWell } from '../src/plugins/macsplex/names';
 import { loadFcsFiles, useStore } from '../src/state/store';
 
-const layout = (names: Record<string, string>) =>
+const layout = (names: Record<string, string>, donorLabels = '') =>
   layoutFromNames(
     Object.entries(names).map(([well, n]) => ({ well, names: [n] })),
     120,
     pairBlanks,
+    donorLabels,
   );
 const blankOf = (rows: LayoutRow[]) => Object.fromEntries(rows.map((r) => [r.well, r.blank_group]));
 
@@ -113,6 +114,58 @@ describe('MACSPlex layout from names', () => {
   });
 });
 
+describe('MACSPlex donors in names', () => {
+  it.each([
+    ['Donor 1 TSPN', 'D1', '', 'TSPN'],
+    ['TSPN_donor01', 'D1', '', 'TSPN'],
+    ['D12_CD143 APC', 'D12', '', 'CD143 APC'],
+    ['Spender 3 TSPN', 'D3', '', 'TSPN'],
+    ['donor A TSPN', 'DA', '', 'TSPN'],
+    ['HD2 TSPN', 'HD2', 'HD', 'TSPN'],
+    ['Healthy donor 2 TSPN', 'HD2', 'HD', 'TSPN'],
+    ['Pat3 TSPN', 'Pat3', 'Pat', 'TSPN'],
+    ['Patient-3 TSPN', 'Pat3', 'Pat', 'TSPN'],
+    ['donor 1 D7 TSPN', 'D1', '', 'D7 TSPN'], // written out wins: D7 may be a day
+    ['TSPN CD9 CD3', '', '', 'TSPN CD9 CD3'], // no donor in CD numbers
+    ['S1 TSPN', '', '', 'S1 TSPN'],
+  ])('%s', (name, donor, donorLabel, text) => {
+    expect(readWellName([name], 'A1')).toMatchObject({ donor, donorLabel, text });
+  });
+
+  it('own labels', () => {
+    expect(readWellName(['HC1 TSPN'], 'A1').donor).toBe('');
+    expect(readWellName(['HC1 TSPN'], 'A1', { donorLabels: 'HC, MI' })).toMatchObject({ donor: 'HC1', donorLabel: 'HC', text: 'TSPN' });
+    expect(readWellName(['S1 TSPN'], 'A1', { donorLabels: 'S' })).toMatchObject({ donor: 'S1', donorLabel: '', text: 'TSPN' });
+    // a label is text, not a pattern
+    expect(readWellName(['x1 TSPN'], 'A1', { donorLabels: '.' }).donor).toBe('');
+  });
+
+  it('wells D1 to D12: well or donor, by whether the other names carry their wells', () => {
+    const no = layout({ A1: 'blank TSPN', A2: 'D1 TSPN', B2: 'D2 TSPN', D4: 'D4 TSPN' });
+    expect(no.rows.find((r) => r.well === 'D4')!.donor).toBe('D4');
+    const yes = layout({ A1: 'blank TSPN-A1', A2: 'D1 TSPN-A2', B2: 'D2 TSPN-B2', D4: 'D1 TSPN-D4', D5: 'TSPN-D5' });
+    expect(yes.rows.find((r) => r.well === 'D4')!.donor).toBe('D1');
+    expect(yes.rows.find((r) => r.well === 'D5')!.donor).toBe('');
+    expect(yes.notes.join(' ')).toMatch(/No donor in the name: D5/);
+  });
+
+  it('replicates stay within a donor; one blank serves all donors; groups of donors stay apart', () => {
+    const { rows, notes } = layout({ A1: 'blank TSPN', A2: 'HD1 TSPN', A3: 'HD1 TSPN', B2: 'HD2 TSPN', B3: 'HD2 TSPN', C2: 'Pat1 TSPN', C3: 'Pat1 TSPN' });
+    expect(notes).toEqual([]);
+    expect(new Set(rows.map((r) => r.blank_group))).toEqual(new Set(['blank TSPN']));
+    expect(rows.find((r) => r.well === 'A3')).toMatchObject({ donor: 'HD1', condition: 'HD TSPN', replicate_group: 'HD1 TSPN' });
+    expect(rows.find((r) => r.well === 'C3')).toMatchObject({ donor: 'Pat1', condition: 'Pat TSPN', replicate_group: 'Pat1 TSPN' });
+    expect(parseLayout(layoutToCsv(rows))).toEqual({ rows, errors: [] });
+  });
+
+  it('a blank that names a donor is only for that donor; several donors in one name are not decided', () => {
+    const r = layout({ A1: 'blank TSPN D1', B1: 'blank TSPN D2', A2: 'D1 TSPN', B2: 'D2 TSPN', C2: 'D3 TSPN', E2: 'D1+D2 TSPN' });
+    expect(blankOf(r.rows)).toMatchObject({ A2: 'blank TSPN d1', B2: 'blank TSPN d2', C2: '' });
+    expect(r.rows.find((x) => x.well === 'E2')!.donor).toBe('');
+    expect(r.notes.join(' ')).toMatch(/Several donors in one name, none was used: E2 \(D1, D2\)/);
+  });
+});
+
 // ------------------------------------------------------------------ with files: names from the .xit tubes and TBNM
 
 const CENTERS: Record<string, number> = { CD9: 1000, CD63: 2000, CD81: 3000 };
@@ -177,5 +230,37 @@ describe('MACSPlex analysis with the automatic layout', () => {
     expect(e.wells.find((w) => w.well === 'A2')!.flags).toContain('blank_staining');
     expect(e.wells.find((w) => w.well === 'A3')!.flags).not.toContain('blank_staining');
     expect(e.notes.join(' ')).toMatch(/another staining.*A2/);
+  });
+
+  it('donor table: each donor counts once, whatever its number of wells', async () => {
+    for (const id of [...engine.samples.keys()]) engine.removeSample(id);
+    st().replaceWorkspace(emptyWorkspace());
+    // blank 100. D1: 200, 300, 400 above it (mean 300); D2: 600 (one well); D3: 900, 900
+    const wells: [string, string, number][] = [
+      ['A1', 'Blank TSPN', 100],
+      ['A2', 'Donor 1 TSPN', 300],
+      ['A3', 'Donor 1 TSPN', 400],
+      ['A4', 'Donor 1 TSPN', 500],
+      ['B2', 'Donor 2 TSPN', 700],
+      ['C2', 'D3 TSPN', 1000],
+      ['C3', 'TSPN D3', 1000],
+    ];
+    await loadFcsFiles(wells.map(([w, n, v]) => file(w, v, { TBNM: n })));
+    const s0: MacsplexState = { ...DEFAULT_STATE, template: TEMPLATE, mode: 'template', tubes: [] };
+    fs.setState(s0);
+    createGates(fs, s0, st().ws.samples[0].id);
+    const s = fs.getState()!;
+    const r = run(s);
+    const d = r.donors.find((x) => x.bead === 'CD9')!;
+    expect(r.donors.length).toBe(3); // one condition, three beads
+    expect(d).toMatchObject({ condition: 'TSPN', n_donors: 3, mean_A: 600, sd_A: 300, cv_A: 0.5, donors: 'D1=300 (3 wells); D2=600 (1 well); D3=900 (2 wells)' });
+    expect(d.flags).toBe('unequal_wells');
+    expect(d.mean_normalized).toBe(1); // all three tetraspanin beads carry the same signal
+    expect(r.run.donors).toBe('D1, D2, D3');
+    // a failed well is left out; a layout without donors gives no donor table
+    const rows = layoutOf(fs, s)!.rows;
+    const f = run({ ...s, layoutText: layoutToCsv(rows.map((x) => (x.well === 'A4' ? { ...x, failed: true } : x))) });
+    expect(f.donors.find((x) => x.bead === 'CD9')!.donors).toContain('D1=250 (2 wells)');
+    expect(run({ ...s, layoutText: layoutToCsv(rows.map((x) => ({ ...x, donor: '' }))) }).donors).toEqual([]);
   });
 });
