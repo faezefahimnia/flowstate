@@ -135,7 +135,9 @@ describe('MACSPlex donors in names', () => {
   it('own labels', () => {
     expect(readWellName(['HC1 TSPN'], 'A1').donor).toBe('');
     expect(readWellName(['HC1 TSPN'], 'A1', { donorLabels: 'HC, MI' })).toMatchObject({ donor: 'HC1', donorLabel: 'HC', text: 'TSPN' });
-    expect(readWellName(['S1 TSPN'], 'A1', { donorLabels: 'S' })).toMatchObject({ donor: 'S1', donorLabel: '', text: 'TSPN' });
+    expect(readWellName(['S1 TSPN'], 'A1', { donorLabels: 'S' })).toMatchObject({ donor: 'S1', donorLabel: 'S', text: 'TSPN' });
+    // a single label on the plate says nothing about a group
+    expect(layout({ A1: 'blank TSPN', A2: 'S1 TSPN' }, 'S').rows[1]).toMatchObject({ donor: 'S1', condition: 'TSPN' });
     // a label is text, not a pattern
     expect(readWellName(['x1 TSPN'], 'A1', { donorLabels: '.' }).donor).toBe('');
   });
@@ -163,6 +165,70 @@ describe('MACSPlex donors in names', () => {
     expect(blankOf(r.rows)).toMatchObject({ A2: 'blank TSPN d1', B2: 'blank TSPN d2', C2: '' });
     expect(r.rows.find((x) => x.well === 'E2')!.donor).toBe('');
     expect(r.notes.join(' ')).toMatch(/Several donors in one name, none was used: E2 \(D1, D2\)/);
+  });
+});
+
+describe('MACSPlex names: findings of the review (v1.6)', () => {
+  const group = (names: Record<string, string>, own = '') => Object.fromEntries(layout(names, own).rows.map((r) => [r.well, r.replicate_group]));
+
+  it('names that differ in a sign, a letter of another alphabet or a decimal are not replicates', () => {
+    for (const [a, b] of [['S1 LPS+ TSPN', 'S1 LPS- TSPN'], ['S1 TSPN LPS+', 'S1 TSPN LPS-'], ['S1 TNFα TSPN', 'S1 TNFβ TSPN'], ['Müller TSPN', 'Möller TSPN'], ['S1 <200 TSPN', 'S1 >200 TSPN'], ['S1 1.5 TSPN', 'S1 1 5 TSPN'], ['S1 control TSPN', 'S1 TSPN']]) {
+      const g = group({ A1: 'blank TSPN', A2: a, A3: a, B2: b, B3: b });
+      expect([a, g.A2 === g.A3, g.A2 !== g.B2]).toEqual([a, true, true]);
+    }
+    expect(layout({ A1: 'blank TSPN', A2: 'S1 TSPN LPS-_A2' }).rows[1].condition).toBe('S1 TSPN LPS-');
+  });
+
+  it('spelling, separators and the order of the stainings do not matter', () => {
+    const g = group({ A1: 'blank TSPN Apo 405', A2: 'S1 TSPN+Apo 405', A3: 'S1_TSPN + Apo_405', A4: 'S1 Apo+TSPN AF405' });
+    expect(new Set([g.A2, g.A3, g.A4]).size).toBe(1);
+  });
+
+  it('"buffer" is a blank only without a donor or other words', () => {
+    const r = layout({ A1: 'blank TSPN', A2: 'D1 PBS buffer TSPN', A3: 'D1 TSPN', B1: 'buffer CD143', B2: 'D1 CD143' });
+    expect(r.rows.find((x) => x.well === 'A2')!.role).toBe('sample');
+    expect(blankOf(r.rows)).toMatchObject({ A3: 'blank TSPN', B2: 'blank CD143' });
+    expect(r.notes.join(' ')).toMatch(/"buffer".*read as a sample.*A2/);
+    for (const n of ['Puffer TSPN', 'Leerkontrolle TSPN', 'BlankTSPN']) expect(readWellName([n], 'A1')).toMatchObject({ role: 'blank', reagents: ['TSPN'] });
+  });
+
+  it('a staining word of another blank must be in the chosen blank', () => {
+    const r = layout({ A1: 'blank TSPN', B1: 'blank lactadherin', A2: 'D1 TSPN+lactadherin', A3: 'D1 TSPN', B2: 'D1 lactadherin' });
+    expect(blankOf(r.rows)).toMatchObject({ A2: '', A3: 'blank TSPN', B2: 'blank lactadherin' });
+    expect(r.notes.join(' ')).toMatch(/No blank for TSPN \+ lactadherin: A2/);
+    expect(readWellName(['D1 AnnV'], 'A1').reagents).toEqual(['Annexin V']);
+    // the position buttons keep such blanks apart too
+    const p = blankOf(pairBlanks(layout({ A1: 'blank CD235a', B1: 'blank lactadherin', C1: 'D1 lactadherin' }).rows, 'column'));
+    expect(p.A1).not.toBe(p.B1);
+  });
+
+  it('days are not donors', () => {
+    const r = layout({ A1: 'blank TSPN', A2: 'S1 d0 TSPN', A3: 'S1 d7 TSPN' });
+    expect(r.rows.map((x) => x.donor)).toEqual(['', '', '']);
+    expect(r.notes.join(' ')).toMatch(/"d0", "d7" can be a day/);
+    expect(layout({ A1: 'blank TSPN', A2: 'd7 TSPN' }, 'd').rows[1].donor).toBe('d7'); // asked for
+    expect(layout({ A1: 'blank TSPN', A2: 'S1 D0 TSPN' }).notes.join(' ')).toMatch(/"D0" was read as a donor/);
+  });
+
+  it('one own label beside other donors stays in the condition', () => {
+    const r = layout({ A1: 'blank TSPN', A2: 'MI1 TSPN', A3: 'MI2 TSPN', B2: 'D1 TSPN', B3: 'D2 TSPN' }, 'MI');
+    expect(r.rows.filter((x) => x.role === 'sample').map((x) => x.condition).sort()).toEqual(['MI TSPN', 'MI TSPN', 'TSPN', 'TSPN']);
+  });
+
+  it('a sample called like its well keeps its name when the names do not carry the wells', () => {
+    const g = group({ A1: 'blank TSPN', C1: 'C1 TSPN', C2: 'C1 TSPN', C3: 'C1 TSPN' });
+    expect([g.C1, g.C2, g.C3]).toEqual(['C1 TSPN', 'C1 TSPN', 'C1 TSPN']);
+    // default tube names, the donor in the second name
+    const wells = [['A1', 'blank TSPN'], ['A2', 'D1 TSPN'], ['A3', 'D2 TSPN'], ['D4', 'D4 TSPN']].map(([well, n]) => ({ well, names: [`01-Well-${well}`, n, `01-Well-${well}.fcs`] }));
+    expect(layoutFromNames(wells, 120, pairBlanks).rows.find((r) => r.well === 'D4')!.donor).toBe('D4');
+  });
+
+  it('layout CSV: German values, and nothing that is not understood', () => {
+    const csv = (failed: string, vol = '120,5') => parseLayout(`well;role;failed;planned_volume_uL\nA1;sample;${failed};${vol}`);
+    for (const y of ['ja', 'WAHR', 'y', 'x']) expect(csv(y)).toMatchObject({ errors: [], rows: [{ failed: true, planned_volume_uL: 120.5 }] });
+    for (const n of ['', 'nein', 'FALSCH', '0']) expect(csv(n)).toMatchObject({ errors: [], rows: [{ failed: false }] });
+    expect(csv('defekt').errors.join()).toMatch(/failed "defekt"/);
+    expect(csv('', 'viel').errors.join()).toMatch(/planned volume "viel"/);
   });
 });
 
@@ -262,5 +328,42 @@ describe('MACSPlex analysis with the automatic layout', () => {
     const f = run({ ...s, layoutText: layoutToCsv(rows.map((x) => (x.well === 'A4' ? { ...x, failed: true } : x))) });
     expect(f.donors.find((x) => x.bead === 'CD9')!.donors).toContain('D1=250 (2 wells)');
     expect(run({ ...s, layoutText: layoutToCsv(rows.map((x) => ({ ...x, donor: '' }))) }).donors).toEqual([]);
+  });
+
+  const setup = async (wells: [string, string, number][], kw: (w: string) => Record<string, string> = () => ({})) => {
+    for (const id of [...engine.samples.keys()]) engine.removeSample(id);
+    st().replaceWorkspace(emptyWorkspace());
+    await loadFcsFiles(wells.map(([w, n, v]) => file(w, v, { TBNM: n, ...kw(w) })));
+    const s0: MacsplexState = { ...DEFAULT_STATE, template: TEMPLATE, mode: 'template', tubes: [] };
+    fs.setState(s0);
+    createGates(fs, s0, st().ws.samples[0].id);
+    return fs.getState()!;
+  };
+
+  it('donor table: other spelling is one condition, no condition does not pool stainings, D1 = d01', async () => {
+    const s = await setup([
+      ['A1', 'blank TSPN Apo 405', 100],
+      ['A2', 'D1 TSPN+Apo 405', 200],
+      ['A3', 'D2 TSPN + Apo 405', 300],
+      ['A4', 'D3 Apo+TSPN AF405', 400],
+      ['B1', 'blank CD143', 100],
+      ['B2', 'D1 CD143', 1100],
+      ['B3', 'D2 CD143', 1100],
+      ['B4', 'D3 CD143', 1100],
+    ]);
+    const cd9 = (x: MacsplexState) => run(x).donors.filter((d) => d.bead === 'CD9').map((d) => [d.n_donors, d.mean_A]);
+    expect(cd9(s)).toEqual([[3, 200], [3, 1000]]);
+    const rows = layoutOf(fs, s)!.rows;
+    expect(cd9({ ...s, layoutText: layoutToCsv(rows.map((r) => ({ ...r, condition: '' }))) })).toEqual([[3, 200], [3, 1000]]);
+    const typed = rows.map((r) => ({ ...r, donor: r.well === 'A3' ? 'd01' : r.well === 'A4' ? 'Donor 3' : r.donor }));
+    expect(cd9({ ...s, layoutText: layoutToCsv(typed) })[0]).toEqual([2, 225]); // D1: (100 + 200) / 2, D3: 300
+  });
+
+  it('names of the .xit are not given to files of another experiment', async () => {
+    const s = await setup([['A1', 'S9 CD143', 500], ['A2', 'blank CD143', 100]], (w) => ({ TBID: `plate2-${w}` }));
+    const tubes = [{ uid: 'plate1-A1', name: 'blank TSPN', fileName: '01-Well-A1.fcs' }, { uid: 'plate1-A2', name: 'S1 TSPN', fileName: '01-Well-A2.fcs' }];
+    const l = layoutOf(fs, { ...s, tubes })!;
+    expect(l.rows.map((r) => [r.well, r.role, r.condition])).toEqual([['A1', 'sample', 'S9 CD143'], ['A2', 'blank', 'blank CD143']]);
+    expect(l.notes[0]).toMatch(/2 FCS files do not belong to the opened experiment.*A1, A2/);
   });
 });

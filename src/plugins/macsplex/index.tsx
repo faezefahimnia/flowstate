@@ -16,6 +16,9 @@ import {
   layoutOf,
   GATE_COLS,
   gateCheck,
+  gatePoints,
+  gatesConfirmed,
+  gatesOutdated,
   gateSignature,
   layoutToCsv,
   METHOD_VERSION,
@@ -27,6 +30,8 @@ import {
   tableRows,
   templateFromPopulations,
   readXit,
+  reporterLabel,
+  secondReporter,
   templateParts,
   usePlateGates,
   WELL_COLS,
@@ -38,11 +43,13 @@ import {
 } from './compute';
 
 type Fs = PluginContext<MacsplexState>;
+const WARN = 'var(--warn, #b45309)';
 
 function fmt(v: unknown): string {
   if (v === null || v === undefined || (typeof v === 'number' && !Number.isFinite(v))) return '–';
   if (typeof v !== 'number') return String(v);
   const a = Math.abs(v);
+  if (Number.isInteger(v)) return v.toLocaleString('en-US');
   return a >= 100 ? Math.round(v).toLocaleString('en-US') : a >= 1 ? v.toFixed(2) : v === 0 ? '0' : v.toPrecision(3);
 }
 
@@ -82,7 +89,7 @@ function Table({ rows, maxHeight = 360 }: { rows: (string | number | null)[][]; 
                 <td
                   key={k}
                   className={k ? undefined : 'left'}
-                  style={k === r.length - 1 && typeof v === 'string' && v ? { color: 'var(--warn, #b45309)' } : undefined}
+                  style={k === r.length - 1 && typeof v === 'string' && v ? { color: WARN } : undefined}
                 >
                   {fmt(v)}
                 </td>
@@ -146,6 +153,15 @@ function DraftInput({ value, onSave, width, label }: { value: string; onSave: (v
   );
 }
 
+/** A CSV saved by Excel is often not UTF-8 but Windows-1252 (umlauts, µ). */
+const decodeText = (b: Uint8Array) => {
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(b);
+  } catch {
+    return new TextDecoder('windows-1252').decode(b);
+  }
+};
+
 // ------------------------------------------------------------------ 1. template
 
 function TemplateCard({ fs, s, update }: { fs: Fs; s: MacsplexState; update: (p: Partial<MacsplexState>) => void }) {
@@ -153,21 +169,23 @@ function TemplateCard({ fs, s, update }: { fs: Fs; s: MacsplexState; update: (p:
   const [tplPop, setTplPop] = useState('');
   const pops = fs.populations();
   const chans = fs.channels();
+  const second = secondReporter(fs, s);
+  const comp = fs.samples().filter((x) => x.compensation);
   const names = templateParts(s.template).beads.map((g) => g.name);
   const unknown = unknownBeadNames(names);
   const rectPops = pops.filter((p) => p.gate.type === 'rect' && !Object.values(s.beads).includes(p.id) && p.id !== s.singles);
   const use = (t: Template | { error: string }) => {
     if ('error' in t) return fs.notify(`Template: ${t.error}.`, 'error');
-    update({ template: t });
-    fs.notify(`Template: ${t.gates.length - 1} bead gates from ${t.source}.`, 'success');
+    update({ template: t, ...(s.singles && !s.gateTemplate ? { gateTemplate: s.template } : {}) });
+    fs.notify(`Template: ${t.gates.length - 1} bead gates from ${t.source}. ${s.singles ? 'Re-create the gates to use it.' : ''}`, 'success');
   };
   // the experiment gives the gates and, with the FCS files, the plate layout (D1, D2)
   const openXit = (name: string, bytes: Uint8Array) => {
     const x = readXit(bytes, name);
     if ('error' in x) return fs.notify(`Template: ${x.error}.`, 'error');
-    update({ template: x.template, tubes: x.tubes });
+    update({ template: x.template, tubes: x.tubes, ...(s.singles && !s.gateTemplate ? { gateTemplate: s.template } : {}) });
     fs.notify(
-      `Template: ${x.template.gates.length - 1} bead gates from ${x.template.source}. ${
+      `Template: ${x.template.gates.length - 1} bead gates from ${x.template.source}. ${s.singles && gatesOutdated({ ...s, gateTemplate: s.gateTemplate ?? s.template, template: x.template }) ? 'Re-create the gates to use it. ' : ''}${
         s.layoutText.trim() ? 'The edited plate layout is kept (use "Read from the names" to replace it).' : 'Plate layout read from the names.'
       }`,
       'success',
@@ -183,6 +201,11 @@ function TemplateCard({ fs, s, update }: { fs: Fs; s: MacsplexState; update: (p:
         {s.template ? `Template: ${names.length} beads from ${s.template.source}.` : 'No template yet.'}
         {unknown.length ? ` Not kit bead names (kept as they are): ${unknown.join(', ')}.` : ''}
       </p>
+      {s.template?.notes?.map((n) => (
+        <p key={n} className="hint" style={{ color: WARN }}>
+          {n}
+        </p>
+      ))}
       <details>
         <summary className="hint">other sources: gates already in this analysis, or a template pasted as JSON</summary>
         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginTop: 6 }}>
@@ -232,8 +255,37 @@ function TemplateCard({ fs, s, update }: { fs: Fs; s: MacsplexState; update: (p:
             </option>
           ))}
         </select>
-        <span className="hint">median per bead population (D3)</span>
+        <b>Second reporter</b>
+        <select
+          className="inp"
+          style={{ width: 'auto', maxWidth: 260 }}
+          aria-label="Second reporter channel"
+          value={fs.findChannel(second) ?? ''}
+          onChange={(e) => update({ reporter2: e.target.value })}
+        >
+          <option value="">none</option>
+          {chans.map((c) => (
+            <option key={c.name} value={c.name}>
+              {c.label ? `${c.label} (${c.name})` : c.name}
+            </option>
+          ))}
+        </select>
+        <span className="hint">median per bead population (D3); the Excel export holds both reporters</span>
       </div>
+      {second && reporterLabel(fs, second).slice(-1) !== reporterLabel(fs, s.reporter).slice(-1) && (
+        <p className="hint" style={{ color: WARN }}>
+          The reporters use different pulse parameters ({reporterLabel(fs, s.reporter)}, {reporterLabel(fs, second)}): keep the same ones for all plates and name them in the methods.
+        </p>
+      )}
+      {comp.length > 0 && (
+        <p className="hint" style={{ color: WARN }}>
+          {comp.length} samples are compensated with a matrix (often taken from the FCS file). MACSPlex is measured without compensation.{' '}
+          <button className="btn sm" onClick={() => fs.removeCompensation(comp.map((x) => x.id))}>
+            Use uncompensated values
+          </button>{' '}
+          Then create the gates again.
+        </p>
+      )}
     </Card>
   );
 }
@@ -248,7 +300,8 @@ function LayoutCard({ fs, s, revision, update }: { fs: Fs; s: MacsplexState; rev
   const auto = lay?.source === 'names';
   const donors = [...new Set(rows.map((r) => r.donor).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'en', { numeric: true }));
   // a change by hand turns the automatic layout into an edited one
-  const set = (next: LayoutRow[]) => update({ layoutText: layoutToCsv(next) });
+  const layoutFor = () => fs.samples().map((x) => x.id);
+  const set = (next: LayoutRow[]) => update({ layoutText: layoutToCsv(next), layoutFor: layoutFor() });
   const edit = (i: number, p: Partial<LayoutRow>) => set(rows.map((r, k) => (k === i ? { ...r, ...p } : r)));
   const cell = (i: number, key: 'donor' | 'sample_id' | 'condition' | 'dose' | 'replicate_group' | 'blank_group', w = 110) => (
     <DraftInput width={w} label={`${rows[i].well} ${key}`} value={rows[i][key]} onSave={(v) => edit(i, { [key]: v.trim() })} />
@@ -258,7 +311,7 @@ function LayoutCard({ fs, s, revision, update }: { fs: Fs; s: MacsplexState; rev
       title="2. Plate layout"
       right={
         <>
-          <OpenFile fs={fs} label="Open layout CSV…" accept=".csv,.txt,.tsv" onFile={(_n, bytes) => update({ layoutText: new TextDecoder().decode(bytes) })} />
+          <OpenFile fs={fs} label="Open layout CSV…" accept=".csv,.txt,.tsv" onFile={(_n, bytes) => update({ layoutText: decodeText(bytes), layoutFor: layoutFor() })} />
           <button
             className="btn sm"
             disabled={!rows.length}
@@ -297,7 +350,7 @@ function LayoutCard({ fs, s, revision, update }: { fs: Fs; s: MacsplexState; rev
             value={s.plannedVolume === null ? '' : String(s.plannedVolume)}
             onSave={(v) => {
               const n = v.trim() === '' ? null : Number(v.replace(',', '.'));
-              if (n === null || Number.isFinite(n)) update({ plannedVolume: n, ...(auto || !rows.length ? {} : { layoutText: layoutToCsv(rows.map((r) => ({ ...r, planned_volume_uL: n }))) }) });
+              if (n === null || Number.isFinite(n)) update({ plannedVolume: n, ...(auto || !rows.length ? {} : { layoutText: layoutToCsv(rows.map((r) => ({ ...r, planned_volume_uL: n }))), layoutFor: layoutFor() }) });
               else fs.notify(`"${v}" is not a number.`, 'error');
             }}
           />
@@ -326,7 +379,7 @@ function LayoutCard({ fs, s, revision, update }: { fs: Fs; s: MacsplexState; rev
             : 'No layout: results show medians only. Open the CytExpert .xit (above) or a layout CSV, or read it from the names of the FCS files.'}
       </p>
       {lay?.notes.map((n) => (
-        <p key={n} className="hint" style={{ color: 'var(--warn, #b45309)' }}>
+        <p key={n} className="hint" style={{ color: WARN }}>
           {n}
         </p>
       ))}
@@ -404,7 +457,8 @@ function GatingCard({ fs, s, revision, update }: { fs: Fs; s: MacsplexState; rev
   const check = useMemo(() => gateCheck(fs, s), [fs, s, revision]);
   const sig = useMemo(() => gateSignature(fs, s), [fs, s, revision]);
   const wells = useMemo(() => wellInfo(fs, s), [fs, s, revision]);
-  const confirmed = s.confirmed && s.confirmed.signature === sig;
+  const outdated = gatesOutdated(s);
+  const confirmed = useMemo(() => gatesConfirmed(fs, s), [fs, s, revision]);
   const realign = () => {
     const id = s.beads[bead];
     const g = fs.populations().find((p) => p.id === id)?.gate as GateGeom | undefined;
@@ -462,6 +516,11 @@ function GatingCard({ fs, s, revision, update }: { fs: Fs; s: MacsplexState; rev
           {s.singles ? 'Re-create gates' : 'Create gates'}
         </button>
       </div>
+      {outdated && (
+        <p className="hint" style={{ color: WARN }}>
+          Another template was opened after these gates were made. The results still use the old gates: re-create them.
+        </p>
+      )}
       {s.singles && (
         <>
           <p className="hint">
@@ -494,7 +553,7 @@ function GatingCard({ fs, s, revision, update }: { fs: Fs; s: MacsplexState; rev
               </select>
               {wells.find((w) => w.sampleId === shownId)?.own && (
                 <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
-                  <span className="hint" style={{ color: 'var(--warn, #b45309)' }}>
+                  <span className="hint" style={{ color: WARN }}>
                     This well has its own gate (against one gate set per plate).
                   </span>
                   <button
@@ -520,7 +579,7 @@ function GatingCard({ fs, s, revision, update }: { fs: Fs; s: MacsplexState; rev
                 </span>
                 <button
                   className="btn sm"
-                  disabled={!check.length || !!confirmed}
+                  disabled={!check.length || confirmed || outdated}
                   onClick={() => update({ confirmed: { at: new Date().toISOString().slice(0, 16).replace('T', ' '), signature: sig } })}
                 >
                   Confirm gate set
@@ -553,21 +612,31 @@ function Page({ fs, revision }: PluginPageProps<MacsplexState>) {
   const hasLayout = !!layoutOf(fs, s);
   // the export tables are built only when exporting (the gate check reads events of every well)
   const SHEETS = ['donors', 'summary', 'beads', 'wells', 'blanks', 'gates', 'run'] as const;
-  const sheet = (name: (typeof SHEETS)[number]) => {
-    if ('error' in res) return [];
-    if (name === 'donors') return tableRows(res.donors, DONOR_COLS);
-    if (name === 'summary') return tableRows(res.summary, SUMMARY_COLS);
-    if (name === 'beads') return tableRows(res.beads, BEAD_COLS);
-    if (name === 'wells') return tableRows(res.wells, WELL_COLS);
-    if (name === 'blanks') return tableRows(res.blanks, BLANK_COLS);
-    if (name === 'gates') return tableRows(gateCheck(fs, s), GATE_COLS);
-    return Object.entries(res.run).map(([k, v]) => [k, v]);
+  const sheet = (r: ReturnType<typeof analyse>, st: MacsplexState, name: (typeof SHEETS)[number]) => {
+    if ('error' in r) return [];
+    if (name === 'donors') return tableRows(r.donors, DONOR_COLS);
+    if (name === 'summary') return tableRows(r.summary, SUMMARY_COLS);
+    if (name === 'beads') return tableRows(r.beads, BEAD_COLS);
+    if (name === 'wells') return tableRows(r.wells, WELL_COLS);
+    if (name === 'blanks') return tableRows(r.blanks, BLANK_COLS);
+    if (name === 'gates') return tableRows(gateCheck(fs, st), GATE_COLS);
+    return Object.entries(r.run).map(([k, v]) => [k, v]);
+  };
+  // an export with unconfirmed gates says so in its file name (and in the run sheet)
+  const draft = ok && String(res.run.plate_flags).includes('gates_not_confirmed') ? '-DRAFT' : '';
+  const second = secondReporter(fs, s);
+  const exportAll = () => {
+    const runs = [s, ...(second ? [{ ...s, reporter: second }] : [])].map((st) => ({ st, r: analyse(fs, st) }));
+    const bad = runs.map((x) => ('error' in x.r ? x.r.error : '')).find(Boolean);
+    if (bad) return fs.notify(`Not exported: ${bad}`, 'error');
+    const tag = (st: MacsplexState) => (runs.length > 1 ? ` ${reporterLabel(fs, st.reporter)}`.replace(/[\\/?*[\]:]/g, '_').slice(0, 31 - 'summary'.length) : '');
+    void fs.saveXlsx(`macsplex${draft}`, [...runs.flatMap(({ st, r }) => SHEETS.map((name) => ({ name: name + tag(st), rows: sheet(r, st, name) }))), { name: 'gate_points', rows: gatePoints(fs, s) }]);
   };
   return (
     <div style={{ display: 'grid', gap: 12, maxWidth: 1200 }}>
       <p className="hint">
         MACSPlex, method v{METHOD_VERSION}. Value per bead and well: median of the reporter in the bead gate, minus the mean of that bead's medians in the
-        well's blank group (beads-only wells). Normalized: divided by the mean of {TETRASPANINS.join(', ')} in the same well.
+        well's blank group (beads-only wells). Normalized: {s.normalizers.length ? `divided by the mean of ${s.normalizers.join(', ')} in the same well` : 'off'}.
         {s.modelB ? ` Model B: offsets from unstained wells, minus the mean of ${ISOTYPES.join(' and ')} in the same well.` : ''} No detection call; low event
         counts and other issues are highlighted, never removed.
       </p>
@@ -579,19 +648,11 @@ function Page({ fs, revision }: PluginPageProps<MacsplexState>) {
         right={
           ok && (
             <>
-              <button
-                className="btn sm"
-                onClick={() =>
-                  void fs.saveXlsx(
-                    'macsplex',
-                    SHEETS.map((name) => ({ name, rows: sheet(name) })),
-                  )
-                }
-              >
-                Excel (all tables)
+              <button className="btn sm" onClick={exportAll}>
+                Excel (all tables{second ? ', both reporters' : ''})
               </button>
               {SHEETS.map((name) => (
-                <button key={name} className="btn sm" onClick={() => void fs.saveCsv(`macsplex-${name}`, sheet(name))}>
+                <button key={name} className="btn sm" onClick={() => void fs.saveCsv(`macsplex${draft}-${name}${second ? `-${reporterLabel(fs, s.reporter)}` : ''}`, sheet(res, s, name))}>
                   {name}.csv
                 </button>
               ))}
@@ -600,6 +661,20 @@ function Page({ fs, revision }: PluginPageProps<MacsplexState>) {
         }
       >
         <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', alignItems: 'center' }}>
+          <span title="Take a marker out when it was used to isolate the EVs (MicroBeads): its epitope is blocked">
+            Normalize to{' '}
+            {TETRASPANINS.map((b) => (
+              <label key={b} style={{ marginLeft: 8 }}>
+                <input
+                  type="checkbox"
+                  aria-label={`Normalize to ${b}`}
+                  checked={s.normalizers.includes(b)}
+                  onChange={(e) => update({ normalizers: TETRASPANINS.filter((x) => (x === b ? e.target.checked : s.normalizers.includes(x))) })}
+                />{' '}
+                {b}
+              </label>
+            ))}
+          </span>
           <label>
             <input type="checkbox" checked={s.modelB} onChange={(e) => update({ modelB: e.target.checked })} /> Model B (isotype-referenced, for PS/PE probes)
           </label>
@@ -664,7 +739,7 @@ const plugin: FlowStatePlugin<MacsplexState> = {
   apiVersion: PLUGIN_API_VERSION,
   id: 'macsplex',
   name: 'MACSPlex',
-  version: '0.4.0',
+  version: '0.5.0',
   description:
     'MACSPlex bead assays: gating from a CytExpert template in checked steps, blank subtraction, tetraspanin normalization, replicate summaries, QC flags.',
   author: 'Faeze',
@@ -853,7 +928,7 @@ export function GatePlot({
   }, [pts, beadPops]);
   const singles = s.singles ? (fs.count(sampleId, s.singles) ?? 0) : 0;
   const counts = useMemo(() => new Map(beadPops.map((b) => [b.id, fs.count(sampleId, b.id) ?? 0])), [fs, beadPops, sampleId, revision]);
-  const [drag, setDrag] = useState<{ bead: string; x0: number; y0: number; dx: number; dy: number } | null>(null);
+  const [drag, setDrag] = useState<{ bead: string; x0: number; y0: number; px: number; py: number; on: boolean; dx: number; dy: number } | null>(null);
   const svg = useRef<SVGSVGElement>(null);
   useEffect(() => setDrag(null), [sampleId]);
   if (!first || !pts || !frame) return <p className="hint">Create the gates to see the bead plot.</p>;
@@ -872,7 +947,7 @@ export function GatePlot({
     if (!drag) return;
     const b = beadPops.find((x) => x.name === drag.bead);
     setDrag(null);
-    if (!b || (Math.abs(drag.dx) < 1e-4 && Math.abs(drag.dy) < 1e-4)) return;
+    if (!b || !drag.on) return;
     const fx = 10 ** drag.dx;
     const fy = 10 ** drag.dy;
     // the shared gate: applies to every well of the plate (a well's own gate is not changed here)
@@ -889,8 +964,10 @@ export function GatePlot({
       style={{ width: '100%', maxWidth: W, background: 'var(--surface, #fff)', touchAction: 'none' }}
       onPointerMove={(e) => {
         if (!drag) return;
+        // a click with a small slip selects a gate; it moves only after 4 pixels
+        if (!drag.on && Math.hypot(e.clientX - drag.px, e.clientY - drag.py) < 4) return;
         const [u, v] = toLog(e);
-        setDrag({ ...drag, dx: u - drag.x0, dy: v - drag.y0 });
+        setDrag({ ...drag, on: true, dx: u - drag.x0, dy: v - drag.y0 });
       }}
       onPointerUp={finish}
       onPointerLeave={finish}
@@ -914,7 +991,7 @@ export function GatePlot({
               if (!movable) return fs.notify(`${b.name}: a vertex at or below 1; this gate cannot be moved on log axes.`, 'error');
               (e.target as Element).setPointerCapture?.(e.pointerId);
               const [u, v] = toLog(e);
-              setDrag({ bead: b.name, x0: u, y0: v, dx: 0, dy: 0 });
+              setDrag({ bead: b.name, x0: u, y0: v, px: e.clientX, py: e.clientY, on: false, dx: 0, dy: 0 });
             }}
           >
             <polygon

@@ -301,7 +301,7 @@ describe('MACSPlex gating steps', () => {
     for (const b of Object.keys(pos)) expect(fs.count(ref, s.beads[b])).toBe(500);
     const g = st().ws.populations.find((p) => p.id === s.beads.CD9)!.gate;
     expect(g.type === 'polygon' && g.points.length).toBe(4);
-    expect(gateCheck(fs, s).map((x) => [x.bead, x.events])).toEqual(Object.keys(pos).map((b) => [b, 500]));
+    expect(gateCheck(fs, s).slice(1).map((x) => [x.bead, x.events])).toEqual(Object.keys(pos).map((b) => [b, 500]));
     st().undo();
     expect(st().ws).toBe(before);
   });
@@ -465,7 +465,7 @@ describe('MACSPlex after review (method v1.3 and fixes)', () => {
     const { s } = await validationPlate();
     fs.removePopulation(s.singles!);
     const c = gateCheck(fs, s);
-    expect(c.length).toBe(6);
+    expect(c.length).toBe(7); // the single beads and 6 beads
     expect(c.every((x) => x.flags.includes('gate_missing') && x.flags.includes('gate_check'))).toBe(true);
   });
 
@@ -545,7 +545,7 @@ describe('MACSPlex after review (method v1.3 and fixes)', () => {
     const spy = vi.spyOn(fs, 'events');
     gateCheck(fs, s);
     const first = spy.mock.calls.length;
-    expect(first).toBeLessThanOrEqual(7 * 3); // 7 wells x (x, y, reporter)
+    expect(first).toBeLessThanOrEqual(7 * 3 + 2); // 7 wells x (x, y, reporter), and x, y of the single-bead gate in the reference well
     gateCheck(fs, s);
     expect(spy.mock.calls.length).toBe(first); // second check: no events read again
     spy.mockRestore();

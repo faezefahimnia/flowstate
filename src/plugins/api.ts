@@ -68,6 +68,8 @@ export interface PluginSample {
   well?: string;
   /** the plate layout's annotations of its well (e.g. { Analyte: "IL-6", "Concentration (pg/ml)": "1000" }) */
   annotations: Readonly<Record<string, string>>;
+  /** the compensation applied to the sample (spillover [source][detector]); null = uncompensated. Every value the API returns follows it */
+  compensation: { name: string; channels: string[]; matrix: number[][] } | null;
 }
 
 /** A measured (or computed) channel. */
@@ -151,6 +153,12 @@ export interface PluginContext<S = unknown> {
    * ...; channel statistics need `channel`). NaN when it does not apply or has no value (no events, sample not loaded).
    */
   stat(sampleId: string, population: string | null, stat: StatKind, channel?: string, percentile?: number): number;
+
+  /**
+   * Use the uncompensated values of these samples (one undo step), for assays measured without compensation. The
+   * matrices stay in the workspace; the Compensation tab applies them again.
+   */
+  removeCompensation(sampleIds: string[]): void;
 
   // ------------------------------------------------------------------ gates (each call is an undo step; see transaction)
 

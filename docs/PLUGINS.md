@@ -76,7 +76,7 @@ shows an error in its page; the rest of the app keeps working.
 
 | | |
 | --- | --- |
-| `samples()` | samples with name, file, event count, whether loaded, FCS keywords, groups, plate, well and the plate layout's annotations of the well (e.g. standard concentrations) |
+| `samples()` | samples with name, file, event count, whether loaded, FCS keywords, groups, plate, well and the plate layout's annotations of the well (e.g. standard concentrations), and the applied compensation matrix (null: uncompensated) |
 | `channels()`, `findChannel(q)` | channels with marker labels; find one by name or marker ("APC-A", "CD63") |
 | `populations()`, `groups()` | the gating tree (id, name, parent, path, shared gate, samples with their own gate) and the groups |
 | `gateFor(population, sample)` | the gate as it applies to a sample: its own gate (made in the app with "Adjust for this sample") or the shared one |
@@ -86,6 +86,7 @@ shows an error in its page; the rest of the app keeps working.
 | `addGate`, `setGate`, `removePopulation` | gates as in the app (raw channel values; types in `src/core/model.ts`, `GateGeom`) |
 | `clearSampleGate(population, sample)` | remove a sample's own gate, so the shared gate applies to it again |
 | `autoGate({ sampleId, x, y, seed })` | the app's auto gate around a seed point (raw values): the bead population there, as a gate to add |
+| `removeCompensation(samples)` | use the uncompensated values of these samples, for assays measured without compensation (undoable) |
 | `transaction(fn)` | everything `fn` changes is one undo step |
 | `getState()`, `setState(v)` | the plugin's own settings / results, saved with the workspace (plain JSON) |
 | `saveCsv(name, rows)`, `saveXlsx(name, sheets)` | export |

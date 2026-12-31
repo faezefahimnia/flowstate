@@ -1,9 +1,9 @@
 # MACSPlex EV Kit IO, human: fixed analysis protocol for the FlowState plugin
 
-- Protocol version: 1.0 (draft; items marked **[SET]** must be filled in by the lab before first use)
+- Protocol version: 1.1 (draft; items marked **[SET]** must be filled in by the lab before first use)
 - Kit: MACSPlex EV Kit IO, human, order no. 130-122-209 (24 tests) or 130-108-813 (96 tests); 37 marker beads, 2 isotype
   control beads. 130-108-813 was formerly sold as "MACSPlex Exosome Kit, human", the name used by the plugin.
-- Software: FlowState branch `macsplex-plugin`, commit `5e8594e`, plugin method v1.3
+- Software: FlowState, plugin method v1.6 (plugin 0.5.0) or later; record the commit you use. Protocol v1.0 was written for method v1.3 (commit `5e8594e`)
 - Scope: raw FCS files to exported tables. Bench steps are listed only where they decide whether the analysis is valid.
 
 Evidence grades used below:
@@ -66,7 +66,7 @@ If any item fails, the plate cannot be repaired by analysis.
 ### Step 1. Archive the raw data
 
 - Copy the FCS files, the CytExpert `.xit` (or template JSON) and the layout CSV into one read-only folder.
-- Record checksums; the plugin does not (gap G4):
+- Record checksums; the plugin does not:
 
 ```bash
 find . -type f ! -name MANIFEST.sha256 -print0 | sort -z | xargs -0 sha256sum > MANIFEST.sha256
@@ -80,19 +80,20 @@ find . -type f ! -name MANIFEST.sha256 -print0 | sort -z | xargs -0 sha256sum > 
 2. Number of files = number of wells acquired.
 3. Check that `$SMNO` (well) is present for each file.
 4. **Compensation view: every sample must read "Uncompensated".** FlowState applies a matrix stored in the FCS file
-   automatically and the plugin does not report it (gap G1). Do this before creating gates.
+   automatically; the plugin shows it and offers "Use uncompensated values". Do this before creating gates.
 
 ### Step 3. Template and reporter (plugin section 1)
 
 1. Open the locked CytExpert `.xit`. One template per instrument and kit lot; file name includes a version.
 2. All 39 beads must be listed.
-3. Reporter: the APC area channel (plugin default `R660-APC-A`).
+3. Reporter: the APC area channel (plugin default `R660-APC-A`). With a second dye, check the preset second reporter; use the
+   same pulse parameter (area or height) on every plate.
 
 ### Step 4. Layout (plugin section 2)
 
-1. Load a prepared CSV: `well, role, sample_id, condition, dose, replicate_group, blank_group, planned_volume_uL, failed`.
-2. Do not use the automatic draft unchecked. It groups wells with the same name and plate column; such a group may be
-   technical replicates.
+1. Name the wells in CytExpert so that role, staining and donor can be read, e.g. "Blank TSPN", "D1 TSPN" (rules: plugin README).
+   Codes only, no patient names. The layout is read when the `.xit` is opened; a CSV can replace it.
+2. Read every note and check the table against the bench sheet: number of blank groups, replicate groups and donors.
 3. `replicate_group` = **technical replicates of one biological sample only**. Never put different donors or cultures in one
    group.
 4. `blank_group` = blanks of the same plate, kit lot, matrix and incubation.
@@ -107,7 +108,7 @@ find . -type f ! -name MANIFEST.sha256 -print0 | sort -z | xargs -0 sha256sum > 
    the whole plate. Judge position in FITC vs PE only, **without looking at APC values**.
 6. No well-specific gates. If one well cannot be gated with the plate gates, repeat it or mark it failed.
 7. Open "Check against the template" and give a written reason for each `gate_check`.
-8. "Confirm gate set". Do not export before this; the plugin allows it (gap G4).
+8. "Confirm gate set". An export without it is named DRAFT and must not be used.
 
 ### Step 6. Signal
 
@@ -151,8 +152,9 @@ normalized(w,b) = model_A(w,b) / mean(model_A(w,CD9), model_A(w,CD63), model_A(w
 Optional in the manual [1]. Use it only if **all** of these hold:
 
 - [ ] decided in section 2
-- [ ] no isolation or enrichment with CD9, CD63 or CD81 MicroBeads; a blocked marker cannot be used (M [1]; gap G3)
-- [ ] CD9, CD63 and CD81 all have events in the sample **and in at least one valid blank** (gap G2)
+- [ ] no isolation or enrichment with CD9, CD63 or CD81 MicroBeads; a blocked marker cannot be used (M [1]): take it out
+      under "Normalize to" for all plates, or do not normalize
+- [ ] CD9, CD63 and CD81 all have events in the sample **and in at least one valid blank** (else no normalized value)
 - [ ] all three model_A values are positive and finite
 - [ ] tetraspanin levels do not themselves differ between the compared groups
 
@@ -218,16 +220,18 @@ The plugin flags; it never removes data. Fixed actions:
 6. **Linearity:** at least 4 input levels. Work only in the range where model_A rises with input; saturation was reported [6].
 7. **Trending:** run the same reference EV sample on each plate and plot it over time (Levey-Jennings).
 
-## 6. Plugin gaps found on 2026-12-31 (commit `5e8594e`)
+## 6. Plugin gaps found in method v1.3 (commit `5e8594e`), and their state in v1.6
 
-| No. | Gap | How established | Until fixed |
-| --- | --- | --- | --- |
-| G1 | A spillover matrix in the FCS file is applied without a warning in the plugin or run record. Synthetic test, 5% PE into APC: CD9 median 1100 became 1050, a blank bead 100 became -100 | Tested; "Uncompensated" restored the raw values | Step 2.4 |
-| G2 | If the blanks have no events for one tetraspanin, normalization silently uses the other two. Synthetic test: CD9 0.50 became 0.67, CD63 1.00 became 1.33, without a flag on those rows | Tested; bug (`compute.ts`, D9) | Step 9 checklist; look for `missing_blank` on CD9, CD63, CD81 |
-| G3 | No setting to leave out a tetraspanin blocked by MicroBeads | Read in code | Do not use the normalized column |
-| G4 | Export is possible with unconfirmed gates; no file checksums, compensation state or gate coordinates in the export | Read in code | Steps 1, 5.8, 11 |
-| G5 | Technical and biological replicates are not separated | Read in code | Steps 4.3 and 12 |
+| No. | Gap in v1.3 | v1.6 |
+| --- | --- | --- |
+| G1 | A spillover matrix in the FCS file is applied without a warning (synthetic test, 5% PE into APC: CD9 median 1100 became 1050) | Fixed: warning, flag `compensated`, matrix in the run record, button for uncompensated values |
+| G2 | Without blank events for one tetraspanin, normalization silently used the other two (synthetic test: CD9 0.50 became 0.67) | Fixed: no normalized value, flag `norm_not_computed`. **Recalculate normalized values exported with v1.5 or older if a tetraspanin has `missing_blank`** |
+| G3 | No setting to leave out a tetraspanin blocked by MicroBeads | Fixed: "Normalize to" |
+| G4 | Export with unconfirmed gates; no checksums, compensation state or gate coordinates | Fixed except checksums: file named DRAFT, flag `gates_not_confirmed`, sheet `gate_points`. Checksums: step 1 |
+| G5 | Technical and biological replicates not separated | Fixed: donors, sheet `donors` (n = donors) |
 
+- All of v1.4 to v1.6 was tested on synthetic files only, and not against the Python reference.
+- For v1.3:
 - Checks that passed: 25 of 25 plugin tests; type check; identical results on repeated runs and with reversed file order.
 - Not tested: real plates. A different reference well also gave identical results, but the synthetic wells had identical bead positions, so
   this says nothing about real plates (acceptance test 3).

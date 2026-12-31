@@ -71,7 +71,7 @@ function checkedGate(g: GateGeom): GateGeom {
   const why = gateProblem(g);
   if (why) throw new Error(`Invalid gate: ${why}`);
   // plain data (the workspace keeps no references to the plugin's objects)
-  return JSON.parse(JSON.stringify(g)) as GateGeom;
+  return structuredClone(g) as GateGeom; // not JSON: an open edge (Infinity) would become null
 }
 
 const contexts = new WeakMap<object, PluginContext<unknown>>();
@@ -90,6 +90,7 @@ export function contextFor<S>(plugin: FlowStatePlugin<S>): PluginContext<S> {
       const w = ws();
       return w.samples.map((s) => {
         const plate = s.plate ? w.plates?.find((p) => p.name === s.plate) : undefined;
+        const comp = s.compId ? w.compensations.find((c) => c.id === s.compId) : undefined;
         return {
           id: s.id,
           name: s.name,
@@ -101,6 +102,7 @@ export function contextFor<S>(plugin: FlowStatePlugin<S>): PluginContext<S> {
           plate: s.plate,
           well: s.well,
           annotations: { ...((s.well && plate?.annotations?.[s.well]) || {}) },
+          compensation: comp ? { name: comp.name, channels: [...comp.channels], matrix: comp.matrix.map((r) => [...r]) } : null,
         };
       });
     },
@@ -242,6 +244,12 @@ export function contextFor<S>(plugin: FlowStatePlugin<S>): PluginContext<S> {
       }
       if (key) parsed.set(key, v);
       return v ?? undefined;
+    },
+
+    removeCompensation(sampleIds) {
+      useStore.getState().update((w) => {
+        for (const s of w.samples) if (sampleIds.includes(s.id)) s.compId = null;
+      });
     },
 
     setState(next) {

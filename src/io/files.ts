@@ -374,7 +374,7 @@ export function importCytExpertXit(bytes: Uint8Array, fileName = 'CytExpert expe
   const st = useStore.getState();
   const content = parseCytExpertXit(bytes);
   const ws0 = st.ws;
-  const samples = ws0.samples.map((s) => ({ id: s.id, fileName: s.fileName }));
+  const samples = ws0.samples.map((s) => ({ id: s.id, fileName: s.fileName, tbid: engine.keywordsOf(s.id)?.['TBID'] }));
   const res = cytExpertXitPopulations(content, workspaceChannels(ws0), samples);
   if (!res.populations.length) throw new Error(`no gates that can be imported${res.warnings.length ? ` (${res.warnings.join('; ')})` : ''}.`);
   const have = new Set(ws0.populations.map((p) => p.name));

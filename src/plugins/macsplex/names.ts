@@ -1,4 +1,4 @@
-// MACSPlex plugin, plate layout from names (decision D1, method v1.5): the staining of each well, its donor, its
+// MACSPlex plugin, plate layout from names (decision D1, method v1.6): the staining of each well, its donor, its
 // blanks and its replicates read from the tube names of the CytExpert experiment (.xit) or the FCS files. Pure functions.
 //
 // Rule: a sample is paired with the blanks of the same staining. Nothing is guessed: a sample without exactly one
@@ -16,6 +16,12 @@ export interface WellName {
   text: string;
   /** "D1", "HD2", "Pat3": the label and the number or letter; "" = none, or several in one name (`donors`) */
   donor: string;
+  /** what makes two names the same: staining (in any order) and the other words, with signs ("LPS+" is not "LPS-") */
+  key: string;
+  /** "buffer" in a name with other words: read as a sample, and reported */
+  bufferWord: boolean;
+  /** lower-case "d7": a day or a donor; not read as a donor, and reported */
+  dayLike: string[];
   /** the donor's label; "" for the general ones (donor, D), which say nothing about a group */
   donorLabel: string;
   /** all donors found; more than one is not decided */
@@ -48,7 +54,7 @@ const REAGENTS: [string, RegExp][] = [
   ['CD143', re(`${L}ACE(?![A-Za-z0-9])`)],
   ['Apotracker', re(`${L}apo${S}?tracker`)],
   ['Apotracker', re(`${L}apo(?:-?15(?!\\d))?${R}`)],
-  ['Annexin V', re(`${L}(?:annexin|anx)(?:${S}?(?:V|A5)${R})?`)],
+  ['Annexin V', re(`${L}(?:annexin|anx|ann(?=${S}?V${R}))(?:${S}?(?:V|A5)${R})?`)],
   ['Isotype', re(`${L}(?:isotype|iso|IgG\\d?[ab]?)${R}`)],
 ];
 const DYES: [string, RegExp][] = [
@@ -60,7 +66,9 @@ const CD = re(`${L}CD${S}?(\\d{1,3}[a-z]?)(?![A-Za-z0-9])`);
 const UNSTAINED = re(`${L}(?:un${S}?stained|no${S}?stain(?:ing)?)${R}`);
 const SETUP = re(`${L}set${S}?up${S}?beads?${R}`);
 const NO_SAMPLE = `(?:no|without|w${S}?o|ohne)${S}{0,2}(?:EVs?|samples?|probe)`;
-const BLANK = re(`${L}(?:beads?${S}*only|only${S}*beads?|blanks?|blk|leer(?:wert)?|(?:MACSPlex${S}*)?buffer|${NO_SAMPLE})${R}`);
+const BLANK = re(`${L}(?:(?:beads?${S}*only|only${S}*beads?|blanks?|blk|leer(?:wert|kontrolle|probe)?|MACSPlex${S}*(?:buffer|puffer)|${NO_SAMPLE})${R}|blank(?=TSPN|CD\\d|Apo|APC))`);
+/** a blank only when nothing else names a sample: "buffer TSPN", but not "D1 PBS buffer TSPN" */
+const BUFFER = re(`${L}(?:buffer|puffer)${R}`);
 const REPLICATE = re(`${L}(?:replicate|repl|rep)${S}?\\d{1,2}(?!\\d)`);
 /** words that say nothing about the staining or the sample */
 const NOISE = new Set(
@@ -78,32 +86,67 @@ const DONORS: [string, string, string][] = [
 export interface NameOptions {
   /** more donor labels as used in the names ("HC, MI"); they go before the built-in ones */
   donorLabels?: string;
-  /** the names do not carry their wells: a "D4" in well D4 is a donor, only "01-Well-D4" is the well */
+  /** the names do not carry their wells: a "D4" in well D4 is a donor (or a sample), only "01-Well-D4" is the well */
   keepWell?: boolean;
 }
 
 /** "HC, MI" -> ["HC", "MI"] */
 export const splitLabels = (s: string | undefined) => [...new Set((s ?? '').split(/[,;\s]+/).filter(Boolean))];
 
+/** The words of a name. Signs that carry meaning stay: "LPS+", "LPS-", "<200", "1.5"; letters of any alphabet. */
+function wordsOf(t: string): string[] {
+  const A = '[\\p{L}\\p{N}]';
+  return t
+    .normalize('NFKC')
+    .replace(/[\u2010-\u2015\u2212]/g, '-')
+    .replace(/(\d),(?=\d)/g, '$1.')
+    .replace(new RegExp(`(?<=${A})\\+(?=${A})|&`, 'gu'), ' + ')
+    .replace(new RegExp(`(?<=${A})-(?=${A})`, 'gu'), ' ')
+    .replace(/(?<!\d)\.|\.(?!\d)/g, ' ')
+    .replace(/[^\p{L}\p{N}+\-<>=.%~]/gu, ' ')
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((w) => (/^(?:plus|and|und)$/i.test(w) ? '+' : w));
+}
+const isWord = (w: string) => /[\p{L}\p{N}]/u.test(w);
+
+/** Cut a part out of a name with one separator directly at it ("TSPN-A1" -> "TSPN"; "LPS- A1" -> "LPS-"). */
+const cut = (t: string, from: number, to: number) => `${t.slice(0, from).replace(/[-_.,;|/]$/, '')} ${t.slice(to).replace(/^[-_.,;|/]/, '')}`;
+const cutAll = (t: string, r: RegExp, hit: (m: RegExpMatchArray) => void = () => {}) => {
+  const found = [...t.matchAll(new RegExp(r.source, r.flags))];
+  found.forEach(hit);
+  return found.reverse().reduce((s, m) => cut(s, m.index!, m.index! + m[0].length), t);
+};
+
+/** "D01", "d1", "Donor 1" -> one key, to compare donors typed by hand */
+export const donorKey = (d: string) =>
+  d
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, '')
+    .replace(/^(?:donor|spender)(?=.)/, 'd')
+    .replace(/(?<!\d)0+(?=\d)/g, '');
+
 /** The donors in a name, and the name without them. The first kind of label that is found counts: own, words, short. */
 function takeDonors(t: string, own: string[]): { text: string; hits: { id: string; label: string }[] } {
   const id = (label: string, n: string) => `${label}${/^\d+$/.test(n) ? Number(n) : n.toUpperCase()}`;
   const NUM = `(\\d{1,4}[a-z]?|[A-Z]\\d{1,3}|[A-Z])(?![A-Za-z0-9])`;
   const tiers: [string, string][][] = [
-    own.map((l) => [own.length > 1 ? l : '', `(?<![A-Za-z0-9])${l.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}${S}{0,2}(\\d{1,4}[a-z]?)(?![A-Za-z0-9])`]),
+    own.map((l) => [l, `(?<![A-Za-z0-9])${l.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}${S}{0,2}(\\d{1,4}[a-z]?)(?![A-Za-z0-9])`]),
     // longest words first: "healthy donor 1" is not "donor 1"
     [...DONORS].sort((a, b) => b[1].length - a[1].length).map(([l, w]) => [l, `${L}(?:${w})${S}{0,2}${NUM}`]),
+    // "d7" can be a day: the short form of donor is a capital D
     DONORS.filter((d) => d[2]).map(([l, , s]) => [l, `(?<![A-Za-z0-9])${s}${S}?(\\d{1,4})(?![A-Za-z0-9])`]),
   ];
   for (const [k, tier] of tiers.entries()) {
     const hits: { id: string; label: string }[] = [];
     let text = t;
     tier.forEach(([label, r], i) => {
+      const pattern = k === 2 && label === 'D' ? new RegExp(r, 'g') : re(r);
       const shown = k === 0 ? own[i] : label;
-      text = text.replace(re(r), (_m, n: string) => {
-        const h = { id: id(shown, n), label: label === 'D' ? '' : label };
+      text = cutAll(text, pattern, (m) => {
+        const h = { id: id(shown, m[1]), label: label === 'D' ? '' : label };
         if (!hits.some((x) => x.id === h.id)) hits.push(h);
-        return ' ';
       });
     });
     if (hits.length) return { text, hits };
@@ -122,25 +165,24 @@ export function withoutWell(name: string, well: string, keepWell = false): strin
   if (m) {
     const found = [...t.matchAll(new RegExp(`(?<![A-Za-z0-9])(?:(?:\\d{1,3}${S})?well${S}*)${keepWell ? '' : '?'}${m[1]}0{0,2}${m[2]}(?![A-Za-z0-9])`, 'gi'))];
     const last = found[found.length - 1]; // the well usually ends the name; an earlier "A1" may be part of the sample
-    if (last) t = `${t.slice(0, last.index)} ${t.slice(last.index! + last[0].length)}`;
+    if (last) t = cut(t, last.index!, last.index! + last[0].length);
   }
-  return tidy(t.replace(re(REPLICATE.source), ' '));
+  return tidy(cutAll(t, REPLICATE));
 }
 
 const tidy = (t: string) =>
   t
-    .replace(/^[\s_\-.,;|/]+|[\s_\-.,;|/]+$/g, '')
+    // separators at the ends; a "-" at a word is kept ("LPS-", "-LPS")
+    .replace(/^(?:[\s_.,;|/]|-(?=[\s_-]|$))+|(?:[\s_.,;|/]|(?<=^|[\s_-])-)+$/g, '')
     .replace(/\s+/g, ' ');
 
-/** What a name says about its well. Only the first name with more than the well itself is used. */
-export function readWellName(names: string[], well: string, opt: NameOptions = {}): WellName {
-  const whole = names.map((n) => withoutWell(n, well, opt.keepWell)).find((t) => /[A-Za-z0-9]/.test(t)) ?? '';
-  const { text: noDonor, hits } = takeDonors(whole, splitLabels(opt.donorLabels));
-  const text = tidy(noDonor);
+/** Staining and words of a text (a name without its well and donor, or a condition typed by hand). */
+function readText(text: string) {
   let t = text;
+  const GAP = '\u0001'; // where a staining stood
   const take = (r: RegExp) => {
     const hit = new RegExp(r.source, r.flags).test(t);
-    if (hit) t = t.replace(new RegExp(r.source, r.flags), ' ');
+    if (hit) t = t.replace(new RegExp(r.source, r.flags), ` ${GAP} `.trim());
     return hit;
   };
   const setup = take(SETUP);
@@ -148,18 +190,75 @@ export function readWellName(names: string[], well: string, opt: NameOptions = {
   const blank = take(BLANK);
   const reagents = uniq(REAGENTS.filter(([, r]) => take(r)).map(([n]) => n));
   const dyes = uniq(DYES.filter(([, r]) => take(r)).map(([n]) => n));
+  // a sign between two stainings, or directly at one, only joins them ("TSPN+Apo", "TSPN + Apo", "LPS+TSPN")
+  const J = '[+\\-&/,]';
+  t = t
+    .replace(new RegExp(`(?<=${GAP})\\s*${J}\\s*(?=${GAP})`, 'g'), ' ')
+    .replace(new RegExp(`${J}(?=${GAP})|(?<=${GAP})${J}|(?<=^|\\s)${J}\\s+(?=${GAP})`, 'g'), ' ')
+    .replaceAll(GAP, ' ');
+  const buffer = take(BUFFER);
+  if (buffer) t = t.replaceAll(GAP, ' ');
+  const words = wordsOf(t);
   const cds = uniq([...t.matchAll(CD)].map((m) => `CD${m[1].toLowerCase()}`));
-  t = t.replace(CD, ' ');
-  const rest = t.split(new RegExp(`${S}+`)).filter((w) => w && !NOISE.has(w.toLowerCase()));
+  const rest = wordsOf(t.replace(CD, ' ')).filter((w) => isWord(w) && !NOISE.has(w.toLowerCase()));
+  const key = [setup && 'setup', unstained && 'unstained', blank && 'blank', buffer && 'buffer', reagents.join('+'), dyes.join('+'), ...words]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+  return { setup, unstained, blank, buffer, reagents, dyes, cds, rest, key };
+}
+
+/** What makes two conditions the same: the stainings in any order, and the other words in theirs. */
+export const conditionKey = (condition: string) => readText(condition).key;
+
+/** The name that is used: the first with more than the well itself. */
+const informative = (names: string[], well: string) => names.find((n) => /[\p{L}\p{N}]/u.test(withoutWell(n, well))) ?? '';
+
+/** What a name says about its well. Only the first name with more than the well itself is used. */
+export function readWellName(names: string[], well: string, opt: NameOptions = {}): WellName {
+  const { text: noDonor, hits } = takeDonors(withoutWell(informative(names, well), well, opt.keepWell), splitLabels(opt.donorLabels));
+  const text = tidy(noDonor);
+  const x = readText(text);
   const one = hits.length === 1 ? hits[0] : null;
-  return { text, donor: one?.id ?? '', donorLabel: one?.label ?? '', donors: hits.map((h) => h.id), role: setup ? 'empty' : blank ? 'blank' : unstained ? 'unstained' : 'sample', reagents, cds, dyes, rest };
+  // "buffer" alone (with a staining) is a blank; with a donor or other words it is a sample in buffer
+  const other = hits.length > 0 || x.cds.length > 0 || x.rest.some((w) => !/^\d+$/.test(w));
+  const blank = x.blank || (x.buffer && !other);
+  return {
+    text,
+    key: x.key,
+    bufferWord: x.buffer && !blank,
+    dayLike: hits.length ? [] : uniq([...text.matchAll(/(?<![A-Za-z0-9])d[ _-]?\d{1,3}(?![A-Za-z0-9])/g)].map((m) => m[0])),
+    donor: one?.id ?? '',
+    donorLabel: one?.label ?? '',
+    donors: hits.map((h) => h.id),
+    role: x.setup ? 'empty' : blank ? 'blank' : x.unstained ? 'unstained' : 'sample',
+    reagents: x.reagents,
+    cds: x.cds,
+    dyes: x.dyes,
+    rest: x.rest,
+  };
 }
 
 const stainLabel = (x: { reagents: string[]; dyes: string[] }) => [x.reagents.join(' + '), x.dyes.length ? `(${x.dyes.join(' + ')})` : ''].filter(Boolean).join(' ');
 
-/** Two names that say different stainings (both must name a reagent, or both a dye). */
-export function stainingsDiffer(a: WellName, b: WellName): boolean {
-  if (a.reagents.length && b.reagents.length && !same(a.reagents, b.reagents)) return true;
+/**
+ * Stainings the reagent list does not know, as the blanks of a plate name them: the CD numbers of blanks, and the words
+ * of blanks without a known reagent that samples use too ("blank lactadherin").
+ */
+export function stainWords(infos: WellName[]): Set<string> {
+  const blanks = infos.filter((x) => x.role === 'blank');
+  const used = new Set(infos.filter((x) => x.role === 'sample').flatMap((x) => x.rest.map((w) => w.toLowerCase())));
+  return new Set([
+    ...blanks.flatMap((b) => b.cds),
+    ...blanks.filter((b) => !b.reagents.length && !b.cds.length).flatMap((b) => b.rest.map((w) => w.toLowerCase()).filter((w) => used.has(w) && !/^[\d.]+$/.test(w))),
+  ]);
+}
+
+/** Two names that say different stainings (both must name a reagent, or both a dye); `known`: see stainWords. */
+export function stainingsDiffer(a: WellName, b: WellName, known: Set<string> = new Set()): boolean {
+  const all = (x: WellName) => uniq([...x.reagents, ...x.cds.filter((c) => known.has(c)), ...x.rest.map((w) => w.toLowerCase()).filter((w) => known.has(w))]);
+  const [ra, rb] = [all(a), all(b)];
+  if (ra.length && rb.length && !same(ra, rb)) return true;
   return !!a.dyes.length && !!b.dyes.length && !subset(a.dyes, b.dyes) && !subset(b.dyes, a.dyes);
 }
 
@@ -174,13 +273,25 @@ export function layoutFromNames(
   donorLabels = '',
 ): AutoLayout {
   const notes: string[] = [];
-  // rows whose letter is also a donor label ("D4" in well D4): the well only when the other names carry their wells
-  const letters = ['D', ...splitLabels(donorLabels)].map((l) => l.toUpperCase());
-  const doubtful = (w: string) => letters.includes(w[0]);
-  const others = wells.filter((w) => !doubtful(w.well) && withoutWell(w.names[0] ?? '', w.well));
-  const carry = others.filter((w) => withoutWell(w.names[0], w.well) !== withoutWell(w.names[0], w.well, true)).length;
-  const keepWell = others.length > 0 && carry * 2 < others.length;
-  const info = new Map(wells.map((w) => [w.well, readWellName(w.names, w.well, { donorLabels, keepWell: keepWell && doubtful(w.well) })]));
+  // do the names carry their wells? "C1 TSPN" in well C1 is sample C1 when the other names do not. File names are asked
+  // separately; rows whose letter is also a donor label ("D4" in well D4) have no vote
+  const own = splitLabels(donorLabels);
+  const letters = ['D', ...own].map((l) => l.toUpperCase());
+  const isFile = (n: string) => /\.(fcs|lmd)$/i.test(n);
+  const carries = (file: boolean) => {
+    const mine = wells.map((w) => ({ well: w.well, n: informative(w.names, w.well) })).filter((w) => w.n && isFile(w.n) === file);
+    const clear = mine.filter((w) => !letters.includes(w.well[0]));
+    const vote = clear.length ? clear : mine;
+    return vote.filter((w) => withoutWell(w.n, w.well) !== withoutWell(w.n, w.well, true)).length * 2 >= vote.length;
+  };
+  const inTubes = carries(false);
+  const inFiles = carries(true);
+  const info = new Map(
+    wells.map((w) => [w.well, readWellName(w.names, w.well, { donorLabels, keepWell: !(isFile(informative(w.names, w.well)) ? inFiles : inTubes) })]),
+  );
+  // the label of a donor group stays in the condition; a single own label only when there are other donors to tell apart
+  const labels = new Set([...info.values()].filter((x) => x.donor).map((x) => x.donorLabel));
+  const group = (x: WellName) => (own.length === 1 && x.donorLabel === own[0] && labels.size < 2 ? '' : x.donorLabel);
   const I = (r: { well: string }) => info.get(r.well)!;
   const col = (w: string) => Number(w.slice(1));
   const order = (w: string) => (/^[A-P]\d+$/.test(w) ? col(w) * 100 + w.charCodeAt(0) : 1e9);
@@ -191,7 +302,7 @@ export function layoutFromNames(
         well: w.well,
         role: x.role,
         sample_id: x.role === 'sample' || x.role === 'unstained' ? x.rest.join(' ') : '',
-        condition: [x.donorLabel, x.text].filter(Boolean).join(' '),
+        condition: [group(x), x.text].filter(Boolean).join(' '),
         dose: '',
         replicate_group: '',
         blank_group: '',
@@ -211,12 +322,19 @@ export function layoutFromNames(
   const without = rows.filter((r) => r.role === 'sample' && named(r) && !r.donor && I(r).donors.length < 2).map((r) => r.well);
   if (donors.size && without.length) notes.push(`No donor in the name: ${without.join(', ')}. Not in the donor table.`);
 
+  const days = rows.filter((r) => I(r).dayLike.length);
+  if (days.length)
+    notes.push(`Lower-case "${uniq(days.flatMap((r) => I(r).dayLike)).join('", "')}" can be a day and is not read as a donor (${days.map((r) => r.well).join(', ')}). For donors write "D7" or "Donor7", or set "d" as own donor label.`);
+  if (donors.has('D0')) notes.push('"D0" was read as a donor. If D0, D7 are days, write them as "day0", "day7" and give the donor as "Donor1".');
+  const inBuffer = rows.filter((r) => I(r).bufferWord && r.role === 'sample').map((r) => r.well);
+  if (inBuffer.length) notes.push(`"buffer" with a donor or other words is read as a sample, not as a blank: ${inBuffer.join(', ')}. Write "blank" for blanks.`);
+
   // replicates: wells of one donor with the same name; a name used in several plate columns with 2 or more wells each is split by
   // column (as before v1.4)
   const byName = new Map<string, LayoutRow[]>();
   for (const r of rows) {
     if (r.role === 'blank' || r.role === 'empty' || !named(r)) continue;
-    const k = [...I(r).donors, I(r).text].join(' ').toLowerCase().split(new RegExp(`${S}+`)).filter(Boolean).join(' ');
+    const k = [...I(r).donors, I(r).key].join(' ').toLowerCase();
     byName.set(k, [...(byName.get(k) ?? []), r]);
   }
   for (const g of byName.values()) {
@@ -230,7 +348,8 @@ export function layoutFromNames(
 
   // "S1 TSPN 1", "S1 TSPN 2": replicates or donors? Not decided here
   const numbered = new Map<string, string[]>();
-  for (const [k, g] of byName) {
+  for (const g of byName.values()) {
+    const k = [...I(g[0]).donors, ...wordsOf(I(g[0]).text)].join(' ').toLowerCase();
     const m = g.length === 1 ? k.match(/^(.*\S) \d{1,2}$/) : null;
     if (m) numbered.set(m[1], [...(numbered.get(m[1]) ?? []), g[0].well]);
   }
@@ -246,6 +365,7 @@ export function layoutFromNames(
     return { rows, notes };
   }
   const blankCds = new Set(blanks.flatMap((b) => I(b).cds));
+  const unknownStains = stainWords(rows.map(I));
   const sampleWords = new Set(samples.flatMap((r) => I(r).rest.map((w) => w.toLowerCase())));
   interface Kind {
     reagents: string[];
@@ -298,13 +418,13 @@ export function layoutFromNames(
     if (r.role !== 'sample' || !named(r)) continue;
     const s = kindOf(r);
     const dyeScore = (k: Kind) => (same(k.dyes, s.dyes) ? 2 : !k.dyes.length || !s.dyes.length ? 1 : subset(k.dyes, s.dyes) || subset(s.dyes, k.dyes) ? 0 : -1);
-    const fit = [...kinds.values()].filter((k) => same(k.reagents, s.reagents) && dyeScore(k) >= 0 && subset(k.words, s.words)).map((k) => ({ k, v: k.words.length * 10 + dyeScore(k) }));
+    const fit = [...kinds.values()].filter((k) => same(k.reagents, s.reagents) && dyeScore(k) >= 0 && subset(k.words, s.words) && subset(s.words.filter((w) => unknownStains.has(w)), k.words)).map((k) => ({ k, v: k.words.length * 10 + dyeScore(k) }));
     const best = Math.max(...fit.map((f) => f.v));
     const top = fit.filter((f) => f.v === best);
     if (top.length === 1) {
       r.blank_group = top[0].k.name;
       used.add(top[0].k.name);
-    } else if (!top.length) add(missing, stainOf(r) || 'no staining in the name', r.well);
+    } else if (!top.length) add(missing, [stainOf(r), ...s.words.filter((w) => unknownStains.has(w))].filter(Boolean).join(' + ') || 'no staining in the name', r.well);
     else add(unclear, `${stainOf(r)}: ${top.map((x) => x.k.name).join(' or ')}`, r.well);
   }
   for (const [k, w] of missing) notes.push(`No blank for ${k}: ${w.join(', ')}. Not blank-subtracted.`);

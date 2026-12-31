@@ -594,11 +594,26 @@ describe.skipIf(!HAVE_REAL)('real CytExpert experiment (opt-in: CYTEXPERT_TESTDA
   }, 300000);
 });
 
+describe('tube-specific shapes with two plates loaded', () => {
+  it('go to the sample with the tube id, not to one with the same file name', () => {
+    const xit = parseCytExpertXit(syntheticXit());
+    const over = (samples: { id: string; fileName: string; tbid?: string }[]) =>
+      Object.keys(cytExpertXitPopulations(xit, [], samples).populations.find((p) => p.name === 'Bead A')!.overrides ?? {});
+    expect(over([{ id: 'other plate', fileName: 't2.fcs', tbid: 'x-2' }, { id: 'renamed', fileName: 'new name.fcs', tbid: 't-2' }])).toEqual(['renamed']);
+    expect(over([{ id: 'other plate', fileName: 't2.fcs', tbid: 'x-2' }])).toEqual([]);
+    expect(over([{ id: 'no id', fileName: 'T2.fcs' }])).toEqual(['no id']);
+  });
+});
+
 describe('MACSPlex: template and tube names of a .xit', () => {
   it('gives the bead gates and the tubes for the plate layout', () => {
     const r = readXit(syntheticXit(), 'plate.xit');
     if ('error' in r) throw new Error(r.error);
     expect(r.template.gates.map((g) => g.name)).toEqual(['Single beads', 'Bead A', 'Bead B']);
     expect(r.tubes).toEqual(TUBES.map((t) => ({ uid: t.uid, name: t.name, fileName: t.file })));
+    // what the template leaves out is said: unreadable gates, gate positions of single tubes
+    const notes = r.template.notes!.join(' ');
+    expect(notes).toMatch(/"Ellipse"/);
+    expect(notes).toMatch(/1 tubes have their own gate positions.*Tube A2/);
   });
 });

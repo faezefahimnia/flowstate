@@ -343,7 +343,8 @@ export function cytExpertXitPopulations(content: XitContent, chans: ChannelRef[]
         .replace(/\.fcs$/i, '')
         .trim()
         .toLowerCase();
-    return samples.find((s) => (s.tbid && s.tbid === t.uid) || (!!t.fileName && base(s.fileName) === base(t.fileName)));
+    // by tube id first; by file name only for samples without one (default names are the same on every plate)
+    return samples.find((s) => s.tbid && s.tbid === t.uid) ?? samples.find((s) => !s.tbid && !!t.fileName && base(s.fileName) === base(t.fileName));
   };
   const pops: Population[] = [];
   // ids first, so that a child stored before its parent still finds it
