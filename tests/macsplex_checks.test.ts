@@ -5,7 +5,7 @@ import { writeFcs } from '../src/core/fcs';
 import { emptyWorkspace } from '../src/core/model';
 import { contextFor } from '../src/plugins/context';
 import macsplex from '../src/plugins/macsplex';
-import { analyse, createGates, DEFAULT_STATE, gateCheck, gatePoints, gatesConfirmed, gateSignature, parseState, parseTemplateText, secondReporter, templateFromPopulations, type MacsplexState, type Template } from '../src/plugins/macsplex/compute';
+import { analyse, createGates, DEFAULT_LIMITS, DEFAULT_STATE, gateCheck, gatePoints, gatesConfirmed, gateSignature, parseState, parseTemplateText, secondReporter, templateFromPopulations, type MacsplexState, type Template } from '../src/plugins/macsplex/compute';
 import { loadFcsFiles, removeSamples, useStore } from '../src/state/store';
 
 const CENTERS: Record<string, number> = { CD9: 1000, CD63: 2000, CD81: 3000, CD41b: 4000 };
@@ -41,7 +41,8 @@ const load = async (wells: Well[]) => {
   for (const id of [...engine.samples.keys()]) engine.removeSample(id);
   st().replaceWorkspace(emptyWorkspace());
   await loadFcsFiles(wells.map(file));
-  const s0: MacsplexState = { ...DEFAULT_STATE, template: TEMPLATE, mode: 'template', tubes: [] };
+  // v1.8: a well with fewer than 500 single beads needs a decision; these synthetic wells have 240
+  const s0: MacsplexState = { ...DEFAULT_STATE, limits: { ...DEFAULT_LIMITS, minEvents: 0 }, template: TEMPLATE, mode: 'template', tubes: [], normalize: 'tspn' };
   fs.setState(s0);
   createGates(fs, s0, st().ws.samples[0].id);
   return fs.getState()!;
@@ -140,6 +141,20 @@ describe('MACSPlex second reporter and gate export', () => {
     expect(v.flagsOf('B2')).toContain('other_dye');
     expect(v.flagsOf('A2')).not.toContain('other_dye');
     expect(run(s).flagsOf('B2')).not.toContain('other_dye');
+  });
+
+  it('other_dye: not for a co-staining of which something can be read in this detector', async () => {
+    const names = ['S1 TSPN + Apo 405', 'S1 CD143+ Apotra 405', 'S1 Apo+Dura 405', 'S1 Apo 405', 'S1 TSPN 405', 'S1 TSPN 405 + CD143 APC', 'S1 SA 405', 'S1 APO647 Dura', 'S1 TSPN + Apo 647', 'S1 TSPN'];
+    const s = await load(names.map((name, i) => ({ well: `A${i + 1}`, name, apc: all(1100), pb: 50 })));
+    const flagged = (v: ReturnType<typeof run>) => names.filter((_, i) => v.flagsOf(`A${i + 1}`).includes('other_dye'));
+    const apc = run(s);
+    expect(flagged(apc)).toEqual(['S1 Apo 405', 'S1 TSPN 405', 'S1 SA 405']);
+    // the dye of Apo is not in the name: no flag, a note
+    expect(apc.notes.filter((n) => n.startsWith('No other_dye'))).toEqual([expect.stringContaining('No other_dye in A3: the dye of Apotracker is not in the name')]);
+    // violet: a name without a dye is not flagged (as before); Dura's dye is unsaid beside Apo 647
+    const violet = run({ ...s, reporter: 'V450-PB-A' });
+    expect(flagged(violet)).toEqual(['S1 TSPN + Apo 647']);
+    expect(violet.notes.join(' ')).toContain('No other_dye in A8: the dye of Duramycin is not in the name');
   });
 
   it('gate vertices, also of single wells', async () => {

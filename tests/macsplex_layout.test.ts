@@ -5,8 +5,8 @@ import { writeFcs } from '../src/core/fcs';
 import { emptyWorkspace } from '../src/core/model';
 import { contextFor } from '../src/plugins/context';
 import macsplex from '../src/plugins/macsplex';
-import { analyse, createGates, DEFAULT_STATE, layoutOf, layoutToCsv, pairBlanks, parseLayout, type LayoutRow, type MacsplexState, type Template } from '../src/plugins/macsplex/compute';
-import { layoutFromNames, readWellName, withoutWell } from '../src/plugins/macsplex/names';
+import { analyse, createGates, DEFAULT_LIMITS, DEFAULT_STATE, layoutOf, layoutToCsv, pairBlanks, parseLayout, type LayoutRow, type MacsplexState, type Template } from '../src/plugins/macsplex/compute';
+import { layoutFromNames, readableBeside, reagentDyes, readWellName, withoutWell } from '../src/plugins/macsplex/names';
 import { loadFcsFiles, useStore } from '../src/state/store';
 
 const layout = (names: Record<string, string>, donorLabels = '') =>
@@ -330,12 +330,13 @@ describe('MACSPlex analysis with the automatic layout', () => {
       ...Object.entries(tbnm).map(([w, n]) => file(w, apc(w), { TBNM: n })),
     ]);
     const tubes = Object.entries(xit).map(([w, name]) => ({ uid: `t-${w}`, name, fileName: '' }));
-    const s0: MacsplexState = { ...DEFAULT_STATE, template: TEMPLATE, mode: 'template', tubes };
+    // v1.8: a well with fewer than 500 single beads needs a decision; these synthetic wells are small
+    const s0: MacsplexState = { ...DEFAULT_STATE, limits: { ...DEFAULT_LIMITS, minEvents: 0 }, template: TEMPLATE, mode: 'template', tubes, normalize: 'tspn' };
     fs.setState(s0);
     expect(createGates(fs, s0, st().ws.samples[0].id)).toEqual({ notes: [] });
     const s = fs.getState()!;
     const r = run(s);
-    expect(r.notes).toEqual([]);
+    expect(r.notes).toEqual(['Limits differ from the defaults (limits_changed): minEvents 0 (default 500).']);
     const m = (g: string) => r.summary.find((x) => x.group === g && x.bead === 'CD9')!;
     expect([m('S1 TSPN').mean_A, m('S1 TSPN').n]).toEqual([1000, 3]);
     expect([m('S1 CD143').mean_A, m('S1 CD143').n]).toEqual([500, 3]);
@@ -387,7 +388,7 @@ describe('MACSPlex analysis with the automatic layout', () => {
       ['C3', 'TSPN D3', 1000],
     ];
     await loadFcsFiles(wells.map(([w, n, v]) => file(w, v, { TBNM: n })));
-    const s0: MacsplexState = { ...DEFAULT_STATE, template: TEMPLATE, mode: 'template', tubes: [] };
+    const s0: MacsplexState = { ...DEFAULT_STATE, template: TEMPLATE, mode: 'template', tubes: [], normalize: 'tspn' };
     fs.setState(s0);
     createGates(fs, s0, st().ws.samples[0].id);
     const s = fs.getState()!;
@@ -395,7 +396,7 @@ describe('MACSPlex analysis with the automatic layout', () => {
     const d = r.donors.find((x) => x.bead === 'CD9')!;
     expect(r.donors.length).toBe(3); // one condition, three beads
     expect(d).toMatchObject({ condition: 'TSPN', n_donors: 3, mean_A: 600, sd_A: 300, cv_A: 0.5, donors: 'D1=300 (3 wells); D2=600 (1 well); D3=900 (2 wells)' });
-    expect(d.flags).toBe('unequal_wells');
+    expect(d.flags).toBe('unequal_wells;bead_map_na;blank_bead_map'); // v1.9: the wells are too small to assess
     expect(d.mean_normalized).toBe(1); // all three tetraspanin beads carry the same signal
     expect(r.run.donors).toBe('D1, D2, D3');
     // a failed well is left out; a layout without donors gives no donor table
@@ -440,5 +441,25 @@ describe('MACSPlex analysis with the automatic layout', () => {
     const l = layoutOf(fs, { ...s, tubes })!;
     expect(l.rows.map((r) => [r.well, r.role, r.condition])).toEqual([['A1', 'sample', 'S9 CD143'], ['A2', 'blank', 'blank CD143']]);
     expect(l.notes[0]).toMatch(/2 FCS files do not belong to the opened experiment.*A1, A2/);
+  });
+});
+
+describe('which dye a name gives which reagent (other_dye)', () => {
+  const dyes = (t: string) => Object.fromEntries(reagentDyes(t).map((x) => [x.reagent, x.dyes.join()]));
+  it('a dye belongs to the reagent beside it, not across "+"', () => {
+    expect(dyes('TSPN + Apo 405')).toEqual({ TSPN: '', Apotracker: 'AF405' });
+    expect(dyes('CD143+ Apotra 405')).toEqual({ CD143: '', Apotracker: 'AF405' });
+    expect(dyes('Apo+Dura 405')).toEqual({ Apotracker: '', Duramycin: 'AF405' });
+    expect(dyes('apo405')).toEqual({ Apotracker: 'AF405' });
+    expect(dyes('APO647 DURA')).toEqual({ Apotracker: 'AF647', Duramycin: '' });
+    expect(dyes('405 Apo + TSPN')).toEqual({ Apotracker: 'AF405', TSPN: '' });
+    expect(dyes('TSPN antibody 405')).toEqual({ TSPN: 'AF405' });
+    expect(dyes('SA A405')).toEqual({ SA: 'AF405' });
+  });
+  it('TSPN and CD143 are APC unless the name says otherwise', () => {
+    expect(readableBeside('Cd143+ dura 405', 'APC')).toEqual({ read: 'yes', unsaid: [] });
+    expect(readableBeside('TSPN + Apo 647', 'AF405')).toEqual({ read: 'no', unsaid: [] });
+    expect(readableBeside('Apo+Dura 405', 'APC')).toEqual({ read: 'unsaid', unsaid: ['Apotracker'] });
+    expect(readableBeside('TSPN 405', 'APC')).toEqual({ read: 'no', unsaid: [] });
   });
 });

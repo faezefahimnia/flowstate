@@ -20,6 +20,7 @@ import {
   templateFromXit,
   analyse,
   createGates,
+  DEFAULT_LIMITS,
   DEFAULT_STATE,
   gateCheck,
   gateSignature,
@@ -141,7 +142,8 @@ async function plate(jitter = 0) {
 /** Template gates as they are (validation mode), layout pasted. */
 async function validationPlate(extra: Partial<MacsplexState> = {}) {
   const { sid } = await plate();
-  const s0: MacsplexState = { ...DEFAULT_STATE, template: TEMPLATE, mode: 'template', layoutText: LAYOUT, ...extra };
+  // v1.8: a well with fewer than 500 single beads needs a decision; these synthetic wells have about 100
+  const s0: MacsplexState = { ...DEFAULT_STATE, limits: { ...DEFAULT_LIMITS, minEvents: 0 }, template: TEMPLATE, mode: 'template', layoutText: LAYOUT, normalize: 'tspn', ...extra };
   fs.setState(s0);
   expect(createGates(fs, s0, sid('A2'))).toEqual({ notes: [] });
   const s = fs.getState()!;
@@ -296,7 +298,8 @@ describe('MACSPlex gating steps', () => {
     expect(fs.count(ref, fs.getState()!.beads.CD9)).toBeLessThan(500);
     const before = st().ws;
     // aligned: every cluster complete, shape kept
-    expect(createGates(fs, { ...fs.getState()!, mode: 'auto' }, ref)).toEqual({ notes: [] });
+    // v1.8: the whole map is shifted first, and the note says by how much
+    expect(createGates(fs, { ...fs.getState()!, mode: 'auto' }, ref)).toMatchObject({ notes: expect.arrayContaining([expect.stringMatching(/Common shift of all bead gates/)]) });
     const s = fs.getState()!;
     for (const b of Object.keys(pos)) expect(fs.count(ref, s.beads[b])).toBe(500);
     const g = st().ws.populations.find((p) => p.id === s.beads.CD9)!.gate;

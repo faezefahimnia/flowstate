@@ -59,3 +59,26 @@ export function unknownBeadNames(names: string[]): string[] {
   const kit = new Set<string>(KIT_BEADS);
   return names.filter((n) => !kit.has(n));
 }
+
+/** Default limits of the bead map check (method 1.8, provisional); they are part of the plugin's limits. */
+export const MAP_LIMITS = {
+  /** a well's own shift larger than this (decades, length of the vector) counts as a different position */
+  mapOffset: 0.1,
+  /** and only when the own shift captures at least this many times more events */
+  mapGain: 1.3,
+  /** fewer single-bead events than this: the well is not assessable */
+  minEvents: 500,
+  /** gates that hold less than this share of the single beads do not fit, shifted or not */
+  minCaptured: 0.3,
+};
+
+/**
+ * Two-digit bead codes of the Miltenyi datasheet 140-004-948.08 (fig. 2, table 1), in the order of KIT_BEADS: tens =
+ * FITC level, units = PE level. The datasheet gives the order of the beads, not their positions.
+ */
+export const BEAD_CODES: Record<string, number> = {
+  CD3: 22, CD4: 23, CD19: 24, CD8: 32, 'HLA-DRDPDQ': 33, CD56: 34, CD105: 35, CD2: 42, CD1c: 43, CD25: 44,
+  CD49e: 45, ROR1: 46, CD209: 52, CD9: 53, 'SSEA-4': 54, 'HLA-ABC': 55, CD63: 56, CD40: 57, CD62P: 63, CD11c: 64,
+  CD81: 65, MCSP: 66, CD146: 67, CD41b: 68, CD42a: 74, CD24: 75, CD86: 76, CD44: 77, CD326: 78, 'CD133-1': 79,
+  CD29: 85, CD69: 86, CD142: 87, CD45: 88, CD31: 89, 'REA control': 96, CD20: 97, CD14: 98, 'mIgG1 control': 99,
+};

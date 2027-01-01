@@ -1,9 +1,9 @@
 # MACSPlex EV Kit IO, human: fixed analysis protocol for the FlowState plugin
 
-- Protocol version: 1.1 (draft; items marked **[SET]** must be filled in by the lab before first use)
+- Protocol version: 1.2 (draft; items marked **[SET]** must be filled in by the lab before first use)
 - Kit: MACSPlex EV Kit IO, human, order no. 130-122-209 (24 tests) or 130-108-813 (96 tests); 37 marker beads, 2 isotype
   control beads. 130-108-813 was formerly sold as "MACSPlex Exosome Kit, human", the name used by the plugin.
-- Software: FlowState, plugin method v1.7 (plugin 0.6.0) or later; record the commit you use. Protocol v1.0 was written for method v1.3 (commit `5e8594e`)
+- Software: FlowState, plugin method v2.1 (plugin 0.9.1) or later; record the commit you use. Protocol v1.0 was written for method v1.3 (commit `5e8594e`)
 - Scope: raw FCS files to exported tables. Bench steps are listed only where they decide whether the analysis is valid.
 
 Evidence grades used below:
@@ -33,7 +33,7 @@ Write these down, with a date, before looking at results.
 | Blanks per plate | At least 3 (plugin flags fewer). One blank meets the manual; 3 is a **labelled addition**, because SD cannot be estimated from one well | L |
 | Input | Same EV amount in every compared well. Manual: 4 to 20 µg EV protein in 120 µL [1]; literature: 1e8 to 1e9 particles by NTA for culture-derived EVs [3]. Titrate each new sample type | M, P |
 | Tetraspanin normalization | Yes or no, decided now (step 9) | M (optional) |
-| Reference well | **[SET]** one fixed rule, e.g. "well B1 on every plate". Do not rely on the default (sample with most events) | L |
+| Reference well | **[SET]** one fixed rule. Plugin default (method v2.1): the not failed sample or blank well whose smallest bead population has the most events (tie: most single beads, then well order); record any other choice | L |
 | Limits | The table in step 10, unchanged after unblinding | L |
 | Exclusion | Only by the criteria in step 10; every exclusion reported with its criterion | A |
 
@@ -101,14 +101,18 @@ find . -type f ! -name MANIFEST.sha256 -print0 | sort -z | xargs -0 sha256sum > 
 ### Step 5. Gates (plugin section 3)
 
 1. Mode "Align the template to the beads of the reference well".
-2. Select the pre-specified reference well by hand, then "Create gates".
+2. Take the reference well by the rule of section 2, then "Create gates". Read the warnings and the alignment notes; look at every
+   bead named in them.
 3. Hierarchy: single beads (FSC vs SSC), then 39 bead gates (FITC vs PE) (M [2]).
-4. Look at every well, blanks included. Each gate must contain one population and no part of its neighbour.
+4. Look at every well, blanks included. Each gate must contain one population and no part of its neighbour. Look closely at
+   sparse beads beside a large population: automatic alignment can miss this without a flag.
 5. If a gate has shifted: first "Align selected bead in this well"; drag by hand only if that fails. Either changes the gate for
-   the whole plate. Judge position in FITC vs PE only, **without looking at APC values**.
+   the whole plate ("Align" is refused if the gate would come too close to another one). Judge position in FITC vs PE only, **without looking at APC values**.
 6. No well-specific gates. If one well cannot be gated with the plate gates, repeat it or mark it failed.
 7. Open "Check against the template" and give a written reason for each `gate_check`.
-8. "Confirm gate set". An export without it is named DRAFT and must not be used.
+8. Work through the review list (`bead_map`, `bead_map_na`, `template_map`, `reference_map`, `reference_failed`): mark a well failed, or accept it
+   with a written reason. Accept only after looking at the well; a well whose beads sit elsewhere is repeated or marked failed.
+9. "Confirm gate set". An export without it is named DRAFT and must not be used.
 
 ### Step 6. Signal
 
@@ -143,7 +147,29 @@ model_A(w,b) = median_APC(w,b) - mean over blanks k of median_APC(k,b)
 - Isotype beads: compare REA and mIgG1 with the blank in every sample. Raised values suggest non-specific EV binding; dilute or
   re-isolate (M [1]). Do not subtract them as well (model B stays off for the standard APC kit).
 
-### Step 9. Tetraspanin normalization (optional)
+### Step 9. Normalisation
+
+**Default (plugin "Normalise to: control well").** Per staining, detector and bead, each technical replicate against the
+beads-only well(s) of the same staining (L, the laboratory's established calculation):
+
+```text
+net_i = median_i - blank           (several blank wells: their mean)
+S/B   = mean(median_i) / max(blank, 500)
+fold_i = median_i / max(blank, 500)
+detected = n >= 2, all net_i > 0, S/B >= 2
+```
+
+Floor 500 and threshold 2 are conventions, not validated limits of detection; state them with the results. Values from
+few events are kept and flagged. Check in the plate layout card that the beads-only wells are the right ones
+("Beads-only (blank) wells").
+
+**Isotype wells (optional, "Normalise to: isotype wells").** Wells with the sample, stained with an isotype antibody
+instead of the detection antibody, replace the blank as the control: net = replicate - isotype, S/B = mean /
+max(isotype, 500); the blank is not subtracted first. Match the isotype to the detection antibody in host, subclass,
+dye and concentration (bench decision, record it). Check the pairing in the layout table (`isotype_group`) and read only
+the detector on which the isotype antibody is measured.
+
+**Tetraspanin normalisation (optional, off by default):**
 
 ```text
 normalized(w,b) = model_A(w,b) / mean(model_A(w,CD9), model_A(w,CD63), model_A(w,CD81))
@@ -179,6 +205,14 @@ The plugin flags; it never removes data. Fixed actions:
 | `blank_n_lt_3` | < 3 | Report; no LoB statement | L |
 | `replicate_cv` | > 30% | Report. CV is unstable when the mean is near 0; use SD there | L |
 | `negative_isotype` | model_A < 0 | Inspect blank and gates | L |
+| `bead_map`, `bead_map_na` | own shift > 0.10 decades with 1.3 times more events, or < 30% of singles in gates; < 500 singles | Review list: repeat, fail, or accept with a reason | L, provisional |
+| `template_map`, `reference_map` | names against the datasheet order; doubtful alignment, or two gate centres closer than half their template distance | Correct the template or reference; else accept with a reason | M [2] for the order; L |
+| `reference_failed` | the reference well of the gates is marked failed | Choose another reference well and re-create the gates | L |
+| `blank_bead_map`, `unstained_bead_map` | the row uses a blank or unstained well that does not fit the bead map | Decide on that well; report | L |
+| `limits_changed` | a limit differs from the default | Justify against the plan; listed in `run` | L |
+| `outside_singles` | share outside the single-bead gate > 0.20 above the blank (samples) | Compare FSC/SSC with the blank; report; no value is changed | L, provisional |
+| `tspn_check` | highest tetraspanin < 0.10 x highest marker | Check bead names and kit; not proof of an error | L, provisional |
+| `other_dye` | the name states dyes and nothing in it can be read in this reporter (TSPN, CD143: APC unless stated; a dye not in the name counts as possibly readable, with a note) | Use the rows of the detector that reads the stain | L |
 | `order_trend` | rho < -0.5 | Check for bead settling; randomize sample order next time | L |
 | `own_gate` | any | Not allowed; use the plate gate again | L |
 
@@ -188,9 +222,9 @@ The plugin flags; it never removes data. Fixed actions:
 
 ### Step 11. Export and archive
 
-1. "Excel (all tables)": `summary`, `beads`, `wells`, `blanks`, `gates`, `run`.
+1. "Excel (all tables)": `normalized`, `net`, `SB`, `log2SB`, then `summary`, `beads`, `wells`, `blanks`, `gates`, `run`.
 2. "Save with data" (.zip: gates and FCS files). The `gates` sheet does not contain the gate coordinates.
-3. In `run`: `gates_confirmed` is not empty, `reference_well` is the pre-specified one, `method_version` and limits are as planned.
+3. In `run`: `gates_confirmed` is not empty, `reference_well` is the pre-specified one, `method_version` and limits are as planned (`limits_changed` lists differences from the defaults).
 4. Record the FlowState commit and "all samples uncompensated: yes" by hand.
 5. Add the exports to the manifest. Never edit an exported file; corrections get a new version.
 

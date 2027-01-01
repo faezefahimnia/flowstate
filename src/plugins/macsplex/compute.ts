@@ -1,13 +1,16 @@
-// MACSPlex plugin, calculations: method specification v1.7 (decisions D1 to D14, see README.md). Everything goes
+// MACSPlex plugin, calculations: method specification v2.1 (decisions D1 to D14, see README.md). Everything goes
 // through `fs`; no UI. The same rules are implemented in the Python reference (macsplex_ref); both must give the same
 // numbers on the same gates. Each rule names the decision it implements.
 import type { GateGeom, PluginContext, PluginSample } from '../api';
-import { pointInPolygon } from '../../core/gating';
+import { applyGate, pointInPolygon, type GateContext } from '../../core/gating';
+import { makeScale } from '../../core/transforms';
 import { parseCytExpertXit } from '../../core/cytexpert';
-import { DEFAULT_REPORTER, ISOTYPES, SINGLES_NAME, TETRASPANINS } from './beads';
-import { conditionKey, donorKey, layoutFromNames, readWellName, stainingsDiffer, stainWords, type AutoLayout } from './names';
+import { alignMap, checkMapOrder, closePairs, fitOffset, wellMapCheck, type WellMapCheck } from './beadmap';
+import { blankChoiceLabel, chooseBlanks, isBlankChoice, isotypeWarning, netOf, normalizedRows, pairIsotypes, type BlankChoice, type Control, type NormalizedRow, type Replicate } from './control';
+import { DEFAULT_REPORTER, ISOTYPES, MAP_LIMITS, SINGLES_NAME, TETRASPANINS } from './beads';
+import { conditionKey, donorKey, layoutFromNames, readWellName, readableBeside, stainingsDiffer, stainWords, type AutoLayout } from './names';
 
-export const METHOD_VERSION = '1.7';
+export const METHOD_VERSION = '2.1';
 export const STATE_VERSION = 1;
 
 // ------------------------------------------------------------------ state (saved with the workspace)
@@ -41,6 +44,14 @@ export interface Limits {
   blankCv: number; // D14, provisional
   orderRho: number; // D14, provisional
   gateCheck: number; // D2 step 3, provisional
+  outsideSingles: number; // share of a bead gate's events outside the single-bead gate, provisional
+  tspnRatio: number; // tspn_check: highest tetraspanin / highest marker, provisional
+  mapOffset: number; // bead_map: own shift of a well (decades), provisional
+  mapGain: number; // bead_map: gain of the own shift, provisional
+  minEvents: number; // bead_map_na: single beads needed to assess a well, provisional
+  minCaptured: number; // bead_map, reference_map: share of single beads in the bead gates, provisional
+  sbFloor: number; // v2.0: S/B divides by the blank, but by this when the blank is lower (a.u.)
+  sbDetect: number; // v2.0: S/B needed for "detected"
 }
 
 export const DEFAULT_LIMITS: Limits = {
@@ -53,7 +64,18 @@ export const DEFAULT_LIMITS: Limits = {
   blankCv: 0.3,
   orderRho: -0.5,
   gateCheck: 0.1,
+  outsideSingles: 0.2,
+  tspnRatio: 0.1,
+  ...MAP_LIMITS,
+  sbFloor: 500,
+  sbDetect: 2,
 };
+
+/** What the replicates are normalised to (v2.0). */
+export type NormalizeMode = 'control' | 'isotype' | 'tspn' | 'none';
+const NORMALIZE_MODES: NormalizeMode[] = ['control', 'isotype', 'tspn', 'none'];
+/** A state saved before v2.0 opens as "control well": its three ticked tetraspanins were only the old default. */
+export const normalizeModeOf = (st: { normalize?: NormalizeMode }): NormalizeMode => st.normalize ?? 'control';
 
 /** A tube of the CytExpert experiment: its name there, and what links it to its FCS file (keyword TBID, file name). */
 export interface TubeName {
@@ -62,14 +84,31 @@ export interface TubeName {
   fileName: string;
 }
 
+/** A person's decision to keep a doubtful well or plate (method 1.8). */
+export interface Acceptance {
+  /** well, "plate", or a bead (reference_map) */
+  well: string;
+  flag: MapFlag;
+  reason: string;
+  at: string;
+  /** the gates it was given for (hash of the gate signature) */
+  gates: string;
+}
+export const MAP_FLAGS = ['template_map', 'reference_map', 'reference_failed', 'bead_map', 'bead_map_na'] as const;
+export type MapFlag = (typeof MAP_FLAGS)[number];
+
 export interface MacsplexState {
   version: 1;
   /** reporter channel, by name or marker label (D3) */
   reporter: string;
   /** v1.6: a second reporter for the same export; null = found from the dyes in the names, '' = none */
   reporter2: string | null;
-  /** D9 (v1.6): the beads used for the normalization; a marker blocked by MicroBeads is taken out, none = off */
+  /** D9 (v1.6): the beads used for the tetraspanin normalisation and tspn_check; a marker blocked by MicroBeads is taken out */
   normalizers: string[];
+  /** v2.0: normalise to the control well (default), to the tetraspanins, or not at all */
+  normalize?: NormalizeMode;
+  /** v2.0: which wells are beads-only; 'names' = as the layout says */
+  blankWells: BlankChoice;
   template: Template | null;
   /** v1.6: the template the current gates were made from; `template` may be a newer one (null in older states: the same) */
   gateTemplate: Template | null;
@@ -101,6 +140,17 @@ export interface MacsplexState {
   limits: Limits;
   /** how the current gates were made (for the run record) */
   gateSource?: string;
+  /** common shift of the current gates against the template; '' = template gates as they are */
+  mapShift: string;
+  /** how clearly the common shift won against the next best position (v1.9); '' = not recorded */
+  mapMargin: string;
+  /** why the alignment in the reference well is doubtful; '' = it is not (flag reference_map) */
+  referenceMap: string;
+  /** what the alignment of the current gates noted (kept where a person can see it) */
+  alignNotes: string[];
+  /** beads the alignment could not place safely (bead name -> why), part of reference_map */
+  referenceBeads: Record<string, string>;
+  accepted: Acceptance[];
 }
 
 export const DEFAULT_STATE: MacsplexState = {
@@ -108,6 +158,8 @@ export const DEFAULT_STATE: MacsplexState = {
   reporter: DEFAULT_REPORTER,
   reporter2: null,
   normalizers: TETRASPANINS,
+  normalize: 'control',
+  blankWells: 'names',
   template: null,
   gateTemplate: null,
   mode: 'auto',
@@ -124,6 +176,12 @@ export const DEFAULT_STATE: MacsplexState = {
   plannedVolume: 120,
   modelB: false,
   limits: DEFAULT_LIMITS,
+  mapShift: '',
+  mapMargin: '',
+  referenceMap: '',
+  alignNotes: [],
+  referenceBeads: {},
+  accepted: [],
 };
 
 const VALIDATION = 'template gates as they are (validation mode)';
@@ -177,6 +235,8 @@ export function parseState(raw: unknown): MacsplexState | null {
     reporter: str(raw.reporter, DEFAULT_REPORTER),
     reporter2: typeof raw.reporter2 === 'string' ? raw.reporter2 : null,
     normalizers: Array.isArray(raw.normalizers) ? TETRASPANINS.filter((b) => (raw.normalizers as unknown[]).includes(b)) : TETRASPANINS,
+    normalize: NORMALIZE_MODES.find((m) => m === raw.normalize) ?? 'control',
+    blankWells: isBlankChoice(raw.blankWells) ? raw.blankWells : 'names',
     template: raw.template ? parseTemplate(raw.template) : null,
     gateTemplate: raw.gateTemplate ? parseTemplate(raw.gateTemplate) : null,
     mode: raw.mode === 'template' ? 'template' : 'auto',
@@ -194,6 +254,18 @@ export function parseState(raw: unknown): MacsplexState | null {
     modelB: raw.modelB === true,
     limits,
     ...(typeof raw.gateSource === 'string' ? { gateSource: raw.gateSource } : {}),
+    mapShift: str(raw.mapShift, ''),
+    mapMargin: str(raw.mapMargin, ''),
+    referenceMap: str(raw.referenceMap, ''),
+    alignNotes: Array.isArray(raw.alignNotes) ? raw.alignNotes.filter((x): x is string => typeof x === 'string') : [],
+    referenceBeads: ids(raw.referenceBeads),
+    accepted: Array.isArray(raw.accepted)
+      ? raw.accepted.filter(isObj).flatMap((a) => {
+          const flag = MAP_FLAGS.find((f) => f === a.flag);
+          const reason = str(a.reason, '').trim();
+          return flag && reason ? [{ well: str(a.well, ''), flag, reason, at: str(a.at, ''), gates: str(a.gates, '') }] : [];
+        })
+      : [],
   };
 }
 
@@ -323,6 +395,8 @@ export interface LayoutRow {
   failed: boolean;
   /** biological replicate (v1.5); '' = not given */
   donor: string;
+  /** v2.0: isotype control group, set by hand (on isotype_only wells and on samples); absent = paired by name */
+  isotype_group?: string;
 }
 
 /** "A01", " a1" -> "A1"; anything else stripped. */
@@ -395,6 +469,7 @@ export function parseLayout(text: string): { rows: LayoutRow[]; errors: string[]
       planned_volume_uL: Number.isFinite(pv) ? pv : null,
       failed: FAILED_YES.includes(failed),
       donor: get('donor'),
+      ...(get('isotype_group') ? { isotype_group: get('isotype_group') } : {}),
     });
   });
   return { rows, errors };
@@ -405,10 +480,12 @@ const LAYOUT_HEAD = ['well', 'role', 'sample_id', 'condition', 'dose', 'replicat
 /** Layout rows as CSV text (the form that is saved and shared with the Python reference). */
 export function layoutToCsv(rows: LayoutRow[]): string {
   const q = (v: string) => (/[",;\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v);
+  // the column only when it is used, so that other layouts stay as before
+  const iso = rows.some((r) => r.isotype_group);
   return [
-    LAYOUT_HEAD.join(','),
+    [...LAYOUT_HEAD, ...(iso ? ['isotype_group'] : [])].join(','),
     ...rows.map((r) =>
-      [r.well, r.role, r.sample_id, r.condition, r.dose, r.replicate_group, r.blank_group, r.planned_volume_uL ?? '', r.failed ? 'yes' : '', r.donor]
+      [r.well, r.role, r.sample_id, r.condition, r.dose, r.replicate_group, r.blank_group, r.planned_volume_uL ?? '', r.failed ? 'yes' : '', r.donor, ...(iso ? [r.isotype_group ?? ''] : [])]
         .map((v) => q(String(v)))
         .join(','),
     ),
@@ -447,16 +524,56 @@ export function autoLayout(fs: PluginContext<MacsplexState>, st: Pick<MacsplexSt
   const tubes = st.tubes ?? [];
   const foreign = tubes.length ? fs.samples().filter((s) => s.keywords['TBID'] && !tubes.some((t) => sameUid(t.uid, s.keywords['TBID']))) : [];
   if (foreign.length)
-    a.notes.unshift(`${foreign.length} FCS files do not belong to the opened experiment (.xit): ${foreign.map((s) => normalizeWell(s.keywords['$SMNO'] ?? '') || s.name).join(', ')}. Their own names were used; open the .xit of this plate.`);
+    a.notes.unshift(`${foreign.length} FCS files do not belong to the opened experiment (.xit): ${foreign.map((s) => normalizeWell(s.keywords['$SMNO'] ?? '') || s.name).join(', ')}. Their tube names come from the FCS files. If the gate template of the other experiment is meant to be used, keep it: opening this plate's own .xit in "1. Template and reporter" replaces the gate template.`);
   return a;
 }
 
-/** The layout in use: the opened or edited CSV, else the automatic one; null when there is none. */
-export function layoutOf(fs: PluginContext<MacsplexState>, st: MacsplexState): { rows: LayoutRow[]; errors: string[]; notes: string[]; source: 'csv' | 'names'; byPosition?: boolean } | null {
+export interface Layout {
+  rows: LayoutRow[];
+  errors: string[];
+  notes: string[];
+  source: 'csv' | 'names';
+  byPosition?: boolean;
+  blankNotes?: string[];
+  unrecognised?: string[];
+}
+
+/** The opened or edited CSV, else the automatic layout, before blank wells are chosen by position. */
+function layoutRead(fs: PluginContext<MacsplexState>, st: MacsplexState): Layout | null {
   if (st.layoutText.trim()) return { ...parseLayout(st.layoutText), notes: [], source: 'csv' };
   if (!st.tubes) return null;
   const a = autoLayout(fs, st);
   return a.rows.length ? { ...a, errors: [], source: 'names' } : null;
+}
+
+/** The layout in use (with the chosen blank wells, v2.0); null when there is none. */
+export function layoutOf(fs: PluginContext<MacsplexState>, st: MacsplexState): Layout | null {
+  const lo = layoutRead(fs, st);
+  const choice = st.blankWells ?? 'names';
+  if (!lo || lo.errors.length || choice === 'names') return lo;
+  const c = chooseBlanks(lo.rows, choice);
+  const replaced = new Set(lo.blankNotes);
+  return { rows: c.rows, errors: [], notes: [...lo.notes.filter((n) => !replaced.has(n)), ...c.notes], source: lo.source };
+}
+
+const CHOOSE = 'under "2. Plate layout", "Beads-only (blank) wells"';
+
+/** Why results are empty for want of a blank, and where to set it; '' when every sample has a blank well. */
+export function blankWarning(lo: Layout | null): string {
+  if (!lo) return 'No plate layout, so no beads-only (blank) wells are known: nothing is subtracted, and net, S/B and replicate results are empty. Open the CytExpert .xit or a layout CSV, or press "Read from the names" under "2. Plate layout".';
+  if (lo.errors.length) return '';
+  const groups = new Set(lo.rows.filter((r) => r.role === 'blank' && r.blank_group).map((r) => r.blank_group));
+  const samples = lo.rows.filter((r) => r.role === 'sample');
+  const lacking = samples.filter((r) => !groups.has(r.blank_group));
+  if (!lacking.length) return '';
+  const what =
+    lacking.length === samples.length
+      ? `No beads-only (blank) well is assigned to any sample, so nothing is subtracted: net, S/B and the replicate results are empty.`
+      : `No beads-only (blank) well for ${lacking.length} of ${samples.length} sample wells (${lacking.map((r) => r.well).join(', ')}): their net, S/B and replicate results are empty.`;
+  const words = lo.unrecognised?.length
+    ? ` The plate fits "first well of each staining", but these words in the names are not known detection reagents: ${lo.unrecognised.join(', ')}. Nothing was applied; if the first wells are beads only, choose that.`
+    : '';
+  return `${what} Choose the blank wells ${CHOOSE}.${words}`;
 }
 
 /**
@@ -622,6 +739,11 @@ export interface WellRow {
   pct_assigned: number;
   acq_order: number;
   flags: string;
+  /** share of the single beads inside the bead gates of this well */
+  captured: number;
+  /** the well's own best shift of the whole map (decades) */
+  map_dx: number;
+  map_dy: number;
 }
 
 export interface BeadRow {
@@ -637,8 +759,13 @@ export interface BeadRow {
   blank_n: number;
   model_A: number;
   model_B: number;
+  /** model A divided by the tetraspanins of the well; empty unless normalised to them */
   normalized: number;
   flags: string;
+  /** events in this well's bead polygon but outside its single-bead gate / all events in the polygon */
+  outside_singles: number;
+  /** share of those outside events at or above the single-bead gate's upper FSC limit */
+  above_fsc: number;
 }
 
 export interface SummaryRow {
@@ -692,6 +819,16 @@ export interface Results {
   blanks: BlankRow[];
   run: Record<string, string | number>;
   notes: string[];
+  /** v2.0: one row per staining and bead, against the control well; empty in the other normalisation modes */
+  normalized: NormalizedRow[];
+  /** results are empty for want of the control (blank, or isotype wells); '' = every sample has one */
+  warning: string;
+}
+
+/** The columns to show: those of the tetraspanin normalisation only when it is on. */
+export function columnsFor<T>(cols: (keyof T)[], st: MacsplexState): (keyof T)[] {
+  const tspn = ['normalized', 'mean_normalized', 'sd_normalized', 'n_normalized'];
+  return normalizeModeOf(st) === 'tspn' ? cols : cols.filter((c) => !tspn.includes(String(c)));
 }
 
 /** The template's top rectangle (single beads) and the bead polygons under it, whatever the rectangle is called. */
@@ -707,9 +844,216 @@ export const gatesTemplate = (st: MacsplexState): Template | null => st.gateTemp
 export const gatesOutdated = (st: MacsplexState): boolean =>
   !!st.singles && !!st.template && !!st.gateTemplate && JSON.stringify(st.template.gates) !== JSON.stringify(st.gateTemplate.gates);
 
-/** D2 step 5: confirmed for exactly these gates, samples and compensation, and the template in use. */
+/**
+ * D2 step 5: confirmed for exactly these gates, samples and compensation, and the template in use; and (v1.8) no
+ * doubtful well or plate left without a decision.
+ */
 export const gatesConfirmed = (fs: PluginContext<MacsplexState>, st: MacsplexState): boolean =>
-  !!st.confirmed && !gatesOutdated(st) && st.confirmed.signature === gateSignature(fs, st);
+  !!st.confirmed && !gatesOutdated(st) && st.confirmed.signature === gateSignature(fs, st) && !openIssues(mapIssues(fs, st)).length;
+
+// ------------------------------------------------------------------ the bead map per well (v1.8)
+
+const wellLabel = (s: PluginSample) => normalizeWell(s.keywords['$SMNO'] ?? '') || s.name;
+
+/** Order of the bead names against the datasheet codes; '' = in order (a bead without a gate is not a violation). */
+export function templateMapProblem(t: Template | null): string {
+  const beads = templateParts(t).beads;
+  if (!beads.length) return '';
+  const o = checkMapOrder(beads);
+  const placed = o.notes.length > 0;
+  return [
+    ...(o.violations.length
+      ? [`names against the datasheet order: ${o.violations.slice(0, 6).map((v) => `${v.a} should be below ${v.b} in ${v.axis}`).join(', ')}${o.violations.length > 6 ? ` and ${o.violations.length - 6} more` : ''}`]
+      : []),
+    ...(o.unknown.length && !placed ? [`names that are not kit beads: ${o.unknown.join(', ')}`] : []),
+    ...(o.duplicates.length ? [`names used twice: ${o.duplicates.join(', ')}`] : []),
+  ].join('; ');
+}
+
+export interface WellMap extends WellMapCheck {
+  sampleId: string;
+  well: string;
+}
+
+const pairText = (pairs: [string, string][]) =>
+  pairs.length ? `${pairs.map(([a, b]) => `${a} and ${b}`).join(', ')}: centres closer than half their distance in the template (two gates may be on one population)` : '';
+
+/** The plate gates as they are now (after any dragging by hand): pairs that came too close to each other. */
+export function closeGates(fs: PluginContext<MacsplexState>, st: MacsplexState): [string, string][] {
+  if (!st.singles) return [];
+  const pops = fs.populations();
+  const gates = beadNames(st).flatMap((name) => {
+    const g = pops.find((p) => p.id === st.beads[name])?.gate as GateGeom | undefined;
+    return g && g.type === 'polygon' ? [{ name, points: g.points as [number, number][] }] : [];
+  });
+  return closePairs(templateParts(gatesTemplate(st)).beads, gates);
+}
+
+/** Why the gates are doubtful (flag reference_map): the alignment, and two gates that are too close now. */
+export function referenceMapProblem(fs: PluginContext<MacsplexState>, st: MacsplexState): string {
+  return [st.referenceMap, pairText(closeGates(fs, st))].filter(Boolean).join('; ');
+}
+
+/** Per reference well; counted again only when its gates or events change. */
+const sharedCache = new Map<string, { sig: string; v: Map<string, Map<string, number>> }>();
+
+/** Single-bead events of the reference well that lie in two bead gates: bead -> other bead -> number of events. */
+function sharedEvents(fs: PluginContext<MacsplexState>, st: MacsplexState): Map<string, Map<string, number>> {
+  const ref = fs.samples().find((s) => s.id === st.reference);
+  const singles = st.singles;
+  if (!singles || !ref?.loaded) return new Map();
+  const gates = beadNames(st).flatMap((name) => {
+    const g = fs.gateFor(st.beads[name], ref.id) as GateGeom | null;
+    return g && g.type === 'polygon' ? [{ name, x: g.x, y: g.y, points: g.points }] : [];
+  });
+  const sig = JSON.stringify([ref.eventCount, ref.compensation ?? null, fs.count(ref.id, singles), fs.gateFor(singles, ref.id), gates]);
+  const hit = sharedCache.get(ref.id);
+  if (hit?.sig === sig) return hit.v;
+  const out = new Map<string, Map<string, number>>();
+  const ex = gates.length ? fs.events(ref.id, gates[0].x, singles) : null;
+  const ey = gates.length ? fs.events(ref.id, gates[0].y, singles) : null;
+  if (ex && ey) {
+    const polys = gates.map((g) => {
+      const px = Float64Array.from(g.points, (p) => p[0]);
+      const py = Float64Array.from(g.points, (p) => p[1]);
+      return { name: g.name, px, py, x0: Math.min(...px), x1: Math.max(...px), y0: Math.min(...py), y1: Math.max(...py) };
+    });
+    const add = (a: string, b: string) => {
+      const m = out.get(a) ?? new Map<string, number>();
+      out.set(a, m.set(b, (m.get(b) ?? 0) + 1));
+    };
+    for (let i = 0; i < ex.length; i++) {
+      const x = ex[i];
+      const y = ey[i];
+      const inside = polys.filter((p) => x >= p.x0 && x <= p.x1 && y >= p.y0 && y <= p.y1 && pointInPolygon(x, y, p.px, p.py));
+      for (const a of inside) for (const b of inside) if (a !== b) add(a.name, b.name);
+    }
+  }
+  sharedCache.set(ref.id, { sig, v: out });
+  return out;
+}
+
+/**
+ * The beads that need a look in the reference well (flag reference_map): events shared with another bead gate, and
+ * what the alignment noted (too few events of its own, stopped by the guard). The note stays after the gate was changed
+ * by hand (v1.9), worded so: a person accepts it with a reason or re-creates the gates.
+ */
+export function referenceBeadProblems(fs: PluginContext<MacsplexState>, st: MacsplexState): { bead: string; reason: string }[] {
+  if (!st.singles) return [];
+  const pops = fs.populations();
+  const shared = sharedEvents(fs, st);
+  return beadNames(st).flatMap((bead) => {
+    const gate = pops.find((p) => p.id === st.beads[bead])?.gate;
+    const untouched = JSON.stringify(gate) === JSON.stringify(st.created[bead]);
+    const noted = st.referenceBeads[bead];
+    const reason = [
+      noted && !untouched ? `${noted}; gate corrected by hand since, check it` : noted,
+      [...(shared.get(bead) ?? [])].map(([other, n]) => `shares ${n} event(s) of the reference well with ${other}`).join(', '),
+    ]
+      .filter(Boolean)
+      .join('; ');
+    return reason ? [{ bead, reason }] : [];
+  });
+}
+
+/** The beads whose gate is doubtful (flag reference_map): named per bead, or one of two gates that are too close. */
+export function doubtfulBeads(fs: PluginContext<MacsplexState>, st: MacsplexState): Set<string> {
+  return new Set([...referenceBeadProblems(fs, st).map((b) => b.bead), ...closeGates(fs, st).flat()]);
+}
+
+/** The reference well of the gates when the layout marks it failed (its name), else ''. */
+export function failedReference(fs: PluginContext<MacsplexState>, st: MacsplexState): string {
+  const ref = st.singles && st.reference ? fs.samples().find((s) => s.id === st.reference) : undefined;
+  const lo = ref ? layoutOf(fs, st) : null;
+  if (!ref || !lo || lo.errors.length) return '';
+  const well = normalizeWell(ref.keywords['$SMNO'] ?? '') || ref.name;
+  return lo.rows.some((r) => r.well === well && r.failed) ? well : '';
+}
+
+/** Per sample; computed again only when its gates, events or the limits change. */
+const mapCache = new Map<string, { sig: string; v: WellMapCheck }>();
+
+/** Every loaded well against the gates that are valid for it. The events of a well are read once and the result kept. */
+export function mapReview(fs: PluginContext<MacsplexState>, st: MacsplexState): WellMap[] {
+  const singles = st.singles;
+  const names = beadNames(st);
+  if (!singles || !names.length || !fs.populations().some((p) => p.id === singles)) return [];
+  const limits = { mapOffset: st.limits.mapOffset, mapGain: st.limits.mapGain, minEvents: st.limits.minEvents, minCaptured: st.limits.minCaptured };
+  return fs
+    .samples()
+    .filter((s) => s.loaded)
+    .map((s) => {
+      const head = fs.gateFor(singles, s.id);
+      const gates = names.flatMap((name) => {
+        const g = fs.gateFor(st.beads[name], s.id) as GateGeom | null;
+        return g && g.type === 'polygon' ? [{ name, x: g.x, y: g.y, points: g.points as [number, number][] }] : [];
+      });
+      const sig = JSON.stringify([s.eventCount, s.compensation ?? null, fs.count(s.id, singles), head, gates, limits]);
+      let hit = mapCache.get(s.id);
+      if (hit?.sig !== sig) {
+        const { x, y } = gates[0] ?? { x: '', y: '' };
+        const ex = gates.length ? fs.events(s.id, x, singles) : null;
+        const ey = gates.length ? fs.events(s.id, y, singles) : null;
+        const same = gates.filter((g) => g.x === x && g.y === y);
+        hit = { sig, v: wellMapCheck(same, ex ?? new Float32Array(0), ey ?? new Float32Array(0), limits) };
+        mapCache.set(s.id, hit);
+      }
+      return { ...hit.v, sampleId: s.id, well: wellLabel(s) };
+    });
+}
+
+export interface MapIssue {
+  /** well, "plate", or a bead (reference_map) */
+  well: string;
+  sampleId: string;
+  flag: MapFlag;
+  reason: string;
+  /** the well is marked failed in the layout */
+  failed: boolean;
+  /** the decision for these gates, if there is one */
+  accepted: Acceptance | null;
+}
+
+/** FNV-1a, to keep an acceptance with the gates it was given for. */
+function hash(text: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 0x01000193);
+  return `${(h >>> 0).toString(16)}-${text.length}`;
+}
+
+/** Everything about the bead map that asks for a person's decision, the doubtful wells first. */
+export function mapIssues(fs: PluginContext<MacsplexState>, st: MacsplexState, review: WellMap[] = mapReview(fs, st)): MapIssue[] {
+  if (!st.singles) return [];
+  const lo = layoutOf(fs, st);
+  const failed = new Set(lo && !lo.errors.length ? lo.rows.filter((r) => r.failed).map((r) => r.well) : []);
+  const template = templateMapProblem(gatesTemplate(st));
+  const reference = referenceMapProblem(fs, st);
+  const gone = failedReference(fs, st);
+  const issues: Omit<MapIssue, 'accepted'>[] = [
+    ...(gone ? [{ well: 'plate', sampleId: '', flag: 'reference_failed' as const, reason: `the reference well ${gone} of the gates is marked failed: choose another reference well and re-create the gates`, failed: false }] : []),
+    ...(template ? [{ well: 'plate', sampleId: '', flag: 'template_map' as const, reason: template, failed: false }] : []),
+    ...(reference ? [{ well: 'plate', sampleId: '', flag: 'reference_map' as const, reason: reference, failed: false }] : []),
+    ...referenceBeadProblems(fs, st).map((b) => ({ well: b.bead, sampleId: '', flag: 'reference_map' as const, reason: b.reason, failed: false })),
+    ...review
+      .filter((w) => !w.fits)
+      .sort((a, b) => Number(!a.assessable) - Number(!b.assessable) || a.captured - b.captured || wellOrder(a.well, b.well))
+      .map((w) => ({ well: w.well, sampleId: w.sampleId, flag: w.assessable ? ('bead_map' as const) : ('bead_map_na' as const), reason: w.reason, failed: failed.has(w.well) })),
+  ];
+  if (!issues.length) return [];
+  const gates = st.accepted.length ? hash(gateSignature(fs, st)) : '';
+  return issues.map((i) => ({ ...i, accepted: st.accepted.find((a) => a.well === i.well && a.flag === i.flag && a.gates === gates) ?? null }));
+}
+
+/** The issues that still block the confirmation. */
+export const openIssues = (issues: MapIssue[]): MapIssue[] => issues.filter((i) => !i.accepted && !i.failed);
+
+/** Keep a doubtful well or plate, with the person's reason, for the current gates. */
+export function acceptIssue(fs: PluginContext<MacsplexState>, st: MacsplexState, well: string, flag: MapFlag, reason: string): { accepted: Acceptance[] } | { error: string } {
+  if (!reason.trim()) return { error: 'Type a reason first.' };
+  if (!mapIssues(fs, st).some((i) => i.well === well && i.flag === flag)) return { error: `${well} has no ${flag} to accept.` };
+  const a: Acceptance = { well, flag, reason: reason.trim(), at: new Date().toISOString().slice(0, 16).replace('T', ' '), gates: hash(gateSignature(fs, st)) };
+  return { accepted: [...st.accepted.filter((x) => !(x.well === well && x.flag === flag)), a] };
+}
 
 /** The gates changed by hand since the plugin made them, the single-bead gate included. */
 export function correctedGates(fs: PluginContext<MacsplexState>, st: MacsplexState): string[] {
@@ -771,8 +1115,97 @@ export function secondReporter(fs: PluginContext<MacsplexState>, st: MacsplexSta
   return labels.find((l) => l.slice(-1).toUpperCase() === first.slice(-1).toUpperCase()) ?? labels[0] ?? '';
 }
 
+interface OutsideCounts {
+  inside: number;
+  outside: number;
+  above: number;
+}
+
+/** Per sample and bead population; replaced when a gate, the compensation or the count changes. */
+const outsideCache = new Map<string, { sig: string; v: OutsideCounts }>();
+
+const LIN_DEFAULT = { type: 'linear' as const, min: 0, max: 16777215 };
+
+/**
+ * Events of a sample in each bead polygon (the gate valid for this sample), split by its single-bead gate (also the
+ * valid one). Gates are evaluated by FlowState's own `applyGate`, so boundaries count as in its gating. A result whose
+ * inside count is not the bead population's count is left out (not comparable). `above` is NaN when the single-bead
+ * gate is no rectangle on FSC.
+ */
+function outsideSingles(fs: PluginContext<MacsplexState>, smp: PluginSample, singlesId: string, popIds: string[]): Map<string, OutsideCounts> {
+  const out = new Map<string, OutsideCounts>();
+  const head = fs.gateFor(singlesId, smp.id);
+  if (!head) return out;
+  const base = `${smp.eventCount}\u0000${JSON.stringify(smp.compensation ?? null)}\u0000${JSON.stringify(head)}`;
+  const todo: { id: string; key: string; sig: string; gate: GateGeom; count: number }[] = [];
+  for (const id of popIds) {
+    const gate = fs.gateFor(id, smp.id) as GateGeom | null;
+    const count = fs.count(smp.id, id);
+    if (!gate || count === null) continue;
+    const key = `${smp.id}\u0000${id}`;
+    const sig = `${base}\u0000${JSON.stringify(gate)}\u0000${count}`;
+    const hit = outsideCache.get(key);
+    if (hit?.sig === sig) out.set(id, hit.v);
+    else todo.push({ id, key, sig, gate, count });
+  }
+  if (!todo.length) return out;
+  const raws = new Map<string, Float32Array | null>();
+  const raw = (c: string) => {
+    if (!raws.has(c)) raws.set(c, fs.events(smp.id, c));
+    return raws.get(c)!;
+  };
+  const shown = new Map<string, Float32Array>();
+  const ctx: GateContext = {
+    raw,
+    display: (c, def) => {
+      const k = `${c}\u0000${JSON.stringify(def)}`;
+      const v = raw(c);
+      if (!v) return null;
+      if (!shown.has(k)) shown.set(k, makeScale(def).fwdArray(v));
+      return shown.get(k)!;
+    },
+    scaleOf: () => LIN_DEFAULT,
+    population: () => new Uint32Array(0),
+    eventCount: smp.eventCount,
+  };
+  const all = new Uint32Array(smp.eventCount);
+  for (let i = 0; i < all.length; i++) all[i] = i;
+  const single = new Uint8Array(smp.eventCount);
+  for (const e of applyGate(head as GateGeom, all, ctx)) single[e] = 1;
+  // the FSC axis of the single-bead rectangle and its upper limit
+  let fsc: Float32Array | null = null;
+  let limit = Infinity;
+  if (head.type === 'rect') {
+    const labels = new Map(fs.channels().map((c) => [c.name, `${c.name} ${c.label}`]));
+    const isFsc = (c: string) => /\bFSC/i.test(labels.get(c) ?? c);
+    const axis = isFsc(head.x) ? ([head.x, head.xmax] as const) : isFsc(head.y) ? ([head.y, head.ymax] as const) : null;
+    if (axis) {
+      fsc = raw(axis[0]);
+      limit = axis[1] ?? Infinity;
+    }
+  }
+  for (const t of todo) {
+    let inside = 0;
+    let outside = 0;
+    let above = 0;
+    for (const e of applyGate(t.gate, all, ctx)) {
+      if (single[e]) inside++;
+      else {
+        outside++;
+        if (fsc && fsc[e] >= limit) above++;
+      }
+    }
+    if (inside !== t.count) continue;
+    const v = { inside, outside, above: fsc ? above : NaN };
+    outsideCache.set(t.key, { sig: t.sig, v });
+    out.set(t.id, v);
+  }
+  return out;
+}
+
 export function analyse(fs: PluginContext<MacsplexState>, st: MacsplexState): Results | { error: string } {
-  const L = st.limits;
+  const L = { ...DEFAULT_LIMITS, ...st.limits };
+  const mode = normalizeModeOf(st);
   const reporter = fs.findChannel(st.reporter);
   if (!reporter) return { error: `Reporter channel "${st.reporter}" not found in the samples.` };
   if (!st.singles || !fs.populations().some((p) => p.id === st.singles)) return { error: 'Create the gates first (Gating).' };
@@ -836,6 +1269,9 @@ export function analyse(fs: PluginContext<MacsplexState>, st: MacsplexState): Re
   );
   if (otherStain.size) notes.push(`The blank has another staining than the sample (by their names): ${[...otherStain].join(', ')}.`);
   const own = ownGates(fs, st);
+  const review = mapReview(fs, st);
+  const mapOf = new Map(review.map((m) => [m.sampleId, m]));
+  const issues = mapIssues(fs, st, review);
 
   // per well x bead: events, median (fs.stat), CI (fs.events)  (D3, D13)
   const B: BeadRow[] = [];
@@ -843,8 +1279,11 @@ export function analyse(fs: PluginContext<MacsplexState>, st: MacsplexState): Re
   for (const w of wellsInOrder) {
     const s = byWell.get(w)!;
     const r = lay.get(w)!;
+    const split = s.loaded ? outsideSingles(fs, s, st.singles, beads.map((b) => st.beads[b])) : null;
     for (const b of beads) {
       const pop = st.beads[b];
+      const o = split?.get(pop);
+      if (split && !o) notes.push(`${w} ${b}: events outside the single-bead gate could not be counted as the bead population counts them; no value.`);
       const n = fs.count(s.id, pop) ?? 0;
       const med = fs.stat(s.id, pop, 'median', reporter);
       const ev = fs.events(s.id, reporter, pop);
@@ -864,6 +1303,8 @@ export function analyse(fs: PluginContext<MacsplexState>, st: MacsplexState): Re
         model_B: NaN,
         normalized: NaN,
         flags: '',
+        outside_singles: o && o.inside + o.outside > 0 ? o.outside / (o.inside + o.outside) : NaN,
+        above_fsc: o && o.outside > 0 ? o.above / o.outside : NaN,
       };
       B.push(row);
       idx.set(`${w}\u0000${b}`, row);
@@ -871,6 +1312,28 @@ export function analyse(fs: PluginContext<MacsplexState>, st: MacsplexState): Re
   }
   const at = (w: string, b: string) => idx.get(`${w}\u0000${b}`)!;
   const failed = (x: BeadRow) => lay.get(x.well)!.failed;
+  // v1.9: doubts go with every row that uses the doubtful gate or well; no value or n changes with them
+  const doubt = doubtfulBeads(fs, st);
+  const mapFlag = (w: string) => {
+    const m = mapOf.get(byWell.get(w)!.id);
+    return !m || m.fits ? '' : m.assessable ? 'bead_map' : 'bead_map_na';
+  };
+  const mapped = (rows: BeadRow[], f: 'bead_map' | 'bead_map_na'): [boolean, string] => [rows.some((x) => mapFlag(x.well) === f), f];
+  const inMean = (x: BeadRow) => !failed(x) && Number.isFinite(x.median);
+  const blankMapped = new Set(B.filter((x) => x.role === 'blank' && inMean(x) && mapFlag(x.well)).map((x) => `${x.blank_group}\u0000${x.bead}`));
+  const usesMappedBlank = (x: BeadRow) => x.role !== 'blank' && !!x.blank_group && blankMapped.has(`${x.blank_group}\u0000${x.bead}`);
+  // model B takes its offsets (the isotype beads' too) from the unstained wells
+  const unstainedMapped = st.modelB && B.some((x) => x.role === 'unstained' && inMean(x) && mapFlag(x.well));
+  const usesMappedUnstained = (x: BeadRow) => unstainedMapped && Number.isFinite(x.model_B);
+  const doubtFlags = (b: string, rows: BeadRow[]): [boolean, string][] => [
+    [doubt.has(b), 'reference_map'],
+    mapped(rows, 'bead_map'),
+    mapped(rows, 'bead_map_na'),
+    [rows.some(usesMappedBlank), 'blank_bead_map'],
+    [rows.some(usesMappedUnstained), 'unstained_bead_map'],
+    // v2.0: the value is divided by another bead's gate that is doubtful
+    [rows.some((x) => Number.isFinite(x.normalized)) && tsp.some((t) => t !== b && doubt.has(t)), 'norm_reference_map'],
+  ];
 
   // D6, D8: blank = mean of the blank group's medians (same bead); failed blank wells left out (v1.3)
   const blankStats = new Map<string, { mean: number; sd: number; n: number }>();
@@ -886,7 +1349,7 @@ export function analyse(fs: PluginContext<MacsplexState>, st: MacsplexState): Re
     const bs = blankStats.get(`${x.blank_group}\u0000${x.bead}`);
     x.blank_mean = bs ? bs.mean : NaN;
     x.blank_n = bs ? bs.n : 0;
-    if (x.role !== 'blank' && x.blank_group) x.model_A = x.median - x.blank_mean;
+    if (x.role !== 'blank' && x.blank_group) x.model_A = netOf(x.median, x.blank_mean);
   }
 
   // v1.7: do the blanks look like beads without EVs? Per well the 90th percentile of its bead medians, in both reporters
@@ -930,7 +1393,9 @@ export function analyse(fs: PluginContext<MacsplexState>, st: MacsplexState): Re
 
   // D9: normalized to the mean of CD9, CD63, CD81 (model A) in the same well. v1.6: only when every one of them has a
   // value (never silently the mean of the others); a marker that cannot be used is taken out in the settings
-  const tsp = TETRASPANINS.filter((b) => st.normalizers.includes(b));
+  // tspn_check asks for the tetraspanins that are not blocked, whatever the values are normalised to
+  const unblocked = TETRASPANINS.filter((b) => st.normalizers.includes(b));
+  const tsp = mode === 'tspn' ? unblocked : [];
   const absent = tsp.filter((b) => !beads.includes(b));
   if (absent.length) notes.push(`No normalization: ${absent.join(', ')} not in the template.`);
   if (tsp.length && tsp.length < TETRASPANINS.length) notes.push(`Normalization uses ${tsp.join(' and ')} only (setting).`);
@@ -939,7 +1404,26 @@ export function analyse(fs: PluginContext<MacsplexState>, st: MacsplexState): Re
     const x = nameOf.get(w)!;
     return reporterDye === 'AF405' || (x.reagents.length > 0 && !x.reagents.includes('TSPN'));
   };
-  const otherDye = new Set(wellsInOrder.filter((w) => reporterDye && nameOf.get(w)!.dyes.length && !readIn(nameOf.get(w)!.dyes, reporterDye)));
+  // the name states dyes, none of them read in this reporter (tspn_check leaves these wells out)
+  const dyeElsewhere = new Set(wellsInOrder.filter((w) => reporterDye && nameOf.get(w)!.dyes.length && !readIn(nameOf.get(w)!.dyes, reporterDye)));
+  // other_dye: nothing else in such a name can be read in this reporter either (a co-staining with two detectors is fine)
+  const beside = new Map([...dyeElsewhere].map((w) => [w, readableBeside(nameOf.get(w)!.text, reporterDye)]));
+  const otherDye = new Set([...dyeElsewhere].filter((w) => beside.get(w)!.read === 'no'));
+  const unsaid = [...dyeElsewhere].filter((w) => beside.get(w)!.read === 'unsaid');
+  if (unsaid.length)
+    notes.push(
+      `No other_dye in ${unsaid.join(', ')}: the dye of ${[...new Set(unsaid.flatMap((w) => beside.get(w)!.unsaid))].join(', ')} is not in the name, so it may be read in ${reporterLabel(fs, st.reporter)}. Check these wells.`,
+    );
+  // outside_singles: doublets are a baseline of every well, so a sample is compared with its own blanks (same bead);
+  // without a usable blank the plain share is used
+  const blankOutside = new Map<string, number>();
+  for (const g of blankGroups)
+    for (const b of beads)
+      blankOutside.set(`${g}\u0000${b}`, mean(B.filter((x) => x.role === 'blank' && x.blank_group === g && x.bead === b && !failed(x)).map((x) => x.outside_singles)));
+  const moreOutside = (x: BeadRow) => {
+    const base = blankOutside.get(`${x.blank_group}\u0000${x.bead}`);
+    return x.role === 'sample' && x.outside_singles - (Number.isFinite(base) ? base! : 0) > L.outsideSingles;
+  };
   for (const w of wellsInOrder) {
     const usable = tsp.length > 0 && !absent.length;
     const tv = usable ? tsp.map((b) => at(w, b)) : [];
@@ -963,9 +1447,34 @@ export function analyse(fs: PluginContext<MacsplexState>, st: MacsplexState): Re
         [corr && ok && tmin > 0 && tmin < L.lowEvents, 'norm_low_events'],
         [f, 'failed_well'],
         [!!own.beads.get(b)?.has(sid) || own.singles.has(sid), 'own_gate'],
+        [moreOutside(x), 'outside_singles'],
+        ...doubtFlags(b, [x]),
       );
     }
   }
+
+  // Do the bead names fit the beads? In a sample stained with the tetraspanin mix at least one tetraspanin is expected
+  // among the brighter markers. A marker taken out of `normalizers` (blocked by MicroBeads) is not asked. Not proof:
+  // some EVs lack tetraspanins. Provisional.
+  const markers = beads.filter((b) => !ISOTYPES.includes(b));
+  const tspnOdd = new Set(
+    wellsInOrder.filter((w) => {
+      const r = lay.get(w)!;
+      const named = nameOf.get(w)!.reagents;
+      const reagents = named.length ? named : readWellName([r.condition], w).reagents;
+      if (r.role !== 'sample' || !reagents.includes('TSPN') || reporterDye === 'AF405' || dyeElsewhere.has(w)) return false;
+      if (!unblocked.length || !TETRASPANINS.every((b) => beads.includes(b))) return false;
+      const t = unblocked.map((b) => at(w, b));
+      // the brightest marker among those with enough events; a tetraspanin with too few: no statement
+      const top = markers
+        .map((b) => at(w, b))
+        .filter((x) => Number.isFinite(x.model_A) && x.events >= L.veryLowEvents)
+        .sort((a, b) => b.model_A - a.model_A)[0];
+      if (!top || t.some((x) => x.events < L.veryLowEvents)) return false;
+      return t.every((x) => Number.isFinite(x.model_A)) && top.model_A > 0 && Math.max(...t.map((x) => x.model_A)) < L.tspnRatio * top.model_A;
+    }),
+  );
+  if (tspnOdd.size) notes.push(`tspn_check: in ${[...tspnOdd].join(', ')} the tetraspanin beads are weak against the brightest marker. Bead names or kit may not match, look at these wells.`);
 
   // per well (D1, D5, D14)
   const W: WellRow[] = wellsInOrder.map((w) => {
@@ -977,6 +1486,7 @@ export function analyse(fs: PluginContext<MacsplexState>, st: MacsplexState): Re
     const assigned = beads.reduce((a, b) => a + at(w, b).events, 0);
     const isoNeg = ISOTYPES.some((b) => beads.includes(b) && at(w, b).model_A < 0);
     const ownAny = own.singles.has(s.id) || beads.some((b) => own.beads.get(b)?.has(s.id));
+    const m = mapOf.get(s.id);
     return {
       well: w,
       sampleId: s.id,
@@ -992,6 +1502,9 @@ export function analyse(fs: PluginContext<MacsplexState>, st: MacsplexState): Re
       singles_per_uL: vol ? singles / vol : NaN,
       pct_assigned: singles ? (100 * assigned) / singles : NaN,
       acq_order: NaN,
+      captured: m ? m.captured : NaN,
+      map_dx: m ? m.dx : NaN,
+      map_dy: m ? m.dy : NaN,
       flags: flags(
         [!s.loaded, 'not_loaded'],
         [r.failed, 'failed_well'],
@@ -1005,6 +1518,9 @@ export function analyse(fs: PluginContext<MacsplexState>, st: MacsplexState): Re
         [otherStain.has(w), 'blank_staining'],
         [!!s.compensation, 'compensated'],
         [otherDye.has(w), 'other_dye'],
+        [tspnOdd.has(w), 'tspn_check'],
+        [!!m && m.assessable && !m.fits, 'bead_map'],
+        [!!m && !m.assessable, 'bead_map_na'],
       ),
     };
   });
@@ -1036,10 +1552,12 @@ export function analyse(fs: PluginContext<MacsplexState>, st: MacsplexState): Re
   for (const [k, d] of groups) {
     const [g, b] = k.split('\u0000');
     const a = d.map((x) => x.model_A).filter(Number.isFinite);
-    const n = a.length;
+    // without a blank there is nothing to calculate: n then counts the measured wells, and the row says why
+    const unblanked = d.every((x) => !x.blank_group || !x.blank_n);
+    const n = unblanked ? d.length : a.length;
     const m = mean(a);
-    const sd = n >= 2 ? sd1(a) : NaN;
-    const cv = n >= 2 && m !== 0 ? sd / Math.abs(m) : NaN;
+    const sd = a.length >= 2 ? sd1(a) : NaN;
+    const cv = a.length >= 2 && m !== 0 ? sd / Math.abs(m) : NaN;
     const rows = d.map((x) => lay.get(x.well)!);
     const one = (v: string[]) => [...new Set(v)].join(' / ');
     S.push({
@@ -1055,6 +1573,7 @@ export function analyse(fs: PluginContext<MacsplexState>, st: MacsplexState): Re
       mean_normalized: mean(d.map((x) => x.normalized)),
       min_events: Math.min(...d.map((x) => x.events)),
       flags: flags(
+        [unblanked, 'no_blank'],
         [n < 2, 'n_lt_2'],
         [Number.isFinite(cv) && cv > L.replicateCv, 'replicate_cv'],
         [d.some((x) => x.events < L.veryLowEvents), 'very_low_events'],
@@ -1062,9 +1581,71 @@ export function analyse(fs: PluginContext<MacsplexState>, st: MacsplexState): Re
         [m < 0, 'below_background'],
         [new Set(rows.map((r) => r.donor)).size > 1, 'several_donors'],
         [d.some((x) => otherDye.has(x.well)), 'other_dye'],
+        ...doubtFlags(b, d),
       ),
     });
   }
+  // v2.0: every replicate against its control well (blank or isotype wells), one row per staining and bead
+  const isotypes = pairIsotypes(layout);
+  const isoMode = mode === 'isotype';
+  // isotype wells: their mean as it is, the blank is not subtracted first (it cancels in net and would change S/B)
+  const isotypeControl: Control = {
+    of: (g, b) => {
+      const all = (isotypes.wells.get(g) ?? []).map((w) => at(w, b));
+      const used = all.filter((x) => !failed(x) && Number.isFinite(x.median));
+      const marks = all
+        .flatMap((x) => x.flags.split(';'))
+        .filter((f) => ['empty_gate', 'very_low_events', 'low_events', 'failed_well', 'own_gate', 'bead_map', 'bead_map_na', 'outside_singles'].includes(f));
+      // the isotype antibody is read on another detector than this one, by the dye in its name
+      const otherDetector = (isotypes.wells.get(g) ?? []).some((w) => otherDye.has(w));
+      const medians = used.map((x) => x.median);
+      return { wells: used.map((x) => x.well), medians, value: mean(medians), flags: [...marks.map((f) => `isotype_${f}`), ...(otherDetector ? ['isotype_other_dye'] : [])] };
+    },
+  };
+  const blankControl: Control = {
+    of: (g, b) => {
+      const all = g ? B.filter((x) => x.role === 'blank' && x.blank_group === g && x.bead === b) : [];
+      const used = all.filter((x) => !failed(x) && Number.isFinite(x.median));
+      const bs = g ? blankStats.get(`${g}\u0000${b}`) : undefined;
+      const marks = all.flatMap((x) => x.flags.split(';')).filter((f) => ['empty_gate', 'very_low_events', 'low_events', 'failed_well', 'own_gate'].includes(f));
+      return {
+        wells: used.map((x) => x.well),
+        medians: used.map((x) => x.median),
+        value: bs ? bs.mean : NaN,
+        flags: [...marks.map((f) => `blank_${f}`), ...(bs && bs.sd / Math.abs(bs.mean) > L.blankCv ? ['blank_cv'] : [])],
+      };
+    },
+  };
+  const control = isoMode ? isotypeControl : blankControl;
+  // what only concerns the blank does not go with a value against the isotype
+  const blankOnly = ['missing_blank', 'blank_bead_map', 'unstained_bead_map', 'below_background'];
+  const inRows = (x: BeadRow) => x.role !== 'blank' && !failed(x) && !!lay.get(x.well)!.replicate_group && (!isoMode || (x.role !== 'isotype_only' && x.role !== 'empty'));
+  const reps: Replicate[] =
+    mode !== 'control' && !isoMode
+      ? []
+      : B.filter(inRows).map((x) => ({
+          staining: lay.get(x.well)!.replicate_group,
+          bead: x.bead,
+          well: x.well,
+          median: x.median,
+          events: x.events,
+          flags: isoMode ? x.flags.split(';').filter((f) => !blankOnly.includes(f)).join(';') : x.flags,
+          control: isoMode ? (isotypes.of.get(x.well) ?? '') : x.blank_group,
+        }));
+  const normalized = normalizedRows(reps, control, isoMode ? 'isotype wells' : 'blank', reporterLabel(fs, st.reporter), L, (bead, v, g) => {
+    const rows = g.map((r) => at(r.well, bead));
+    const cv = v.n >= 2 && v.net_mean !== 0 ? v.net_sd / Math.abs(v.net_mean) : NaN;
+    return flags(
+      [!Number.isFinite(control.of(g[0].control, bead).value), isoMode ? 'no_isotype' : 'no_blank'],
+      [v.n < 2, 'n_lt_2'],
+      [cv > L.replicateCv, 'replicate_cv'],
+      [v.net_mean < 0, 'below_background'],
+      [!isoMode && g.some((r) => otherStain.has(r.well)), 'blank_staining'],
+      [g.some((r) => otherDye.has(r.well)), 'other_dye'],
+      ...doubtFlags(bead, rows).filter(([, f]) => !isoMode || !blankOnly.includes(f)),
+    ).split(';');
+  });
+
   // v1.5: over donors. First the mean of each donor's wells, then mean, SD (n - 1) and CV of the donor means; the same
   // wells as in the replicate summary
   const DN: DonorRow[] = [];
@@ -1111,6 +1692,7 @@ export function analyse(fs: PluginContext<MacsplexState>, st: MacsplexState): Re
         [all.some((x) => x.events < L.veryLowEvents), 'very_low_events'],
         [ids.some((d) => new Set(m.get(d)!.map((x) => lay.get(x.well)!.blank_group)).size > 1), 'several_blank_groups'],
         [M < 0, 'below_background'],
+        ...doubtFlags(b, all),
       ),
     });
   }
@@ -1124,7 +1706,11 @@ export function analyse(fs: PluginContext<MacsplexState>, st: MacsplexState): Re
       blank_sd: v.sd,
       n: v.n,
       blank_cv: cv,
-      flags: flags([cv > L.blankCv, 'blank_cv'], [v.n < 3, 'blank_n_lt_3']),
+      flags: flags(
+        [cv > L.blankCv, 'blank_cv'],
+        [v.n < 3, 'blank_n_lt_3'],
+        ...doubtFlags(b, B.filter((x) => x.role === 'blank' && x.blank_group === g && x.bead === b && inMean(x))),
+      ),
     };
   });
   if (notLoaded.length) notes.push(`Not loaded (FCS file missing): ${notLoaded.join(', ')}; their values are empty.`);
@@ -1134,27 +1720,62 @@ export function analyse(fs: PluginContext<MacsplexState>, st: MacsplexState): Re
   const comp = samples.filter((s) => s.compensation);
   if (comp.length)
     notes.push(`${comp.length} of ${samples.length} samples are compensated (${[...new Set(comp.map((s) => s.compensation!.name))].join(', ')}). The kit is measured without compensation; medians and gates follow the matrix.`);
+  const changed = (Object.keys(DEFAULT_LIMITS) as (keyof Limits)[]).filter((k) => L[k] !== DEFAULT_LIMITS[k]).map((k) => `${k} ${L[k]} (default ${DEFAULT_LIMITS[k]})`);
+  if (changed.length) notes.push(`Limits differ from the defaults (limits_changed): ${changed.join(', ')}.`);
+  const refFailed = failedReference(fs, st);
+  if (refFailed) notes.push(`The reference well ${refFailed} of the gates is marked failed (reference_failed). Choose another reference well and re-create the gates.`);
   const ref = st.reference ? samples.find((s) => s.id === st.reference) : undefined;
   const isConfirmed = gatesConfirmed(fs, st);
   const outdated = gatesOutdated(st);
   if (outdated) notes.push(`Another template (${st.template!.source}) was opened after the gates were made: the results still use the old gates. Re-create the gates.`);
   const refGone = !!st.reference && !ref;
   if (refGone) notes.push('The reference well of the gates is not among the samples (another plate?). Re-create the gates for this plate.');
+  const refWell = ref ? normalizeWell(ref.keywords['$SMNO'] ?? '') || ref.name : '';
+  // a beads-only well is a fine reference; other controls, or a well outside the layout, are not
+  const refNotSample = !!lo && !!ref && !referenceRole(lay.get(refWell)?.role);
   const corrected = correctedGates(fs, st);
   const oldLayout = !!st.layoutText.trim() && st.layoutFor.length > 0 && !samples.some((s) => st.layoutFor.includes(s.id));
   if (oldLayout) notes.push('The edited layout was made for other samples (another plate?). Use "Read from the names" or open the layout of this plate.');
+  const open = openIssues(issues);
+  if (open.length) {
+    const of = (f: MapFlag) => open.filter((i) => i.flag === f).map((i) => i.well);
+    const parts = MAP_FLAGS.filter((f) => of(f).length).map((f) => (of(f).join() === 'plate' ? f : `${f}: ${of(f).join(', ')}`));
+    notes.push(`The gate set cannot be confirmed yet (${parts.join('; ')}). See the review list under Gating.`);
+  }
   // from how the gates were made, not from the setting for the next ones
   const asTemplate = st.gateSource ? st.gateSource === VALIDATION : st.mode === 'template';
+  // the note only when the gates were aligned on it; the flag also in validation mode
+  if (refNotSample && !asTemplate) notes.push(`The reference well ${refWell} is neither a sample nor a blank (${lay.get(refWell)?.role ?? 'not in the layout'}). Choose a sample or blank well and re-create the gates.`);
+  const warning = isoMode ? isotypeWarning(layout, isotypes) : blankWarning(lo);
+  if (isoMode) notes.push(...isotypes.notes);
+  const isotypeWellsUsed = [...isotypes.wells].map(([g, w]) => `${g} (${w.join(', ')}): ${[...isotypes.of].filter(([s, x]) => x === g && !w.includes(s)).map(([s]) => s).join(', ') || 'no sample'}`);
+  const blankWellsUsed = blankGroups.map((g) => {
+    const of = (role: Role) => layout.filter((r) => r.role === role && r.blank_group === g).map((r) => r.well).join(', ');
+    return `${of('blank')}: ${of('sample') || 'no sample'}`;
+  });
   const run: Record<string, string | number> = {
     method_version: METHOD_VERSION,
     plugin_version: fs.plugin.version,
     gate_source: `${st.gateSource || (st.mode === 'template' ? VALIDATION : 'template aligned to the beads of the reference well')}; template: ${gatesTemplate(st)?.source ?? 'none'}`,
     gates_corrected: corrected.join(', '),
     template_notes: gatesTemplate(st)?.notes?.join(' ') ?? '',
-    reference_well: ref ? normalizeWell(ref.keywords['$SMNO'] ?? '') || ref.name : '',
+    reference_well: refWell,
     gates_confirmed: isConfirmed ? st.confirmed!.at : '',
+    map_shift: st.mapShift,
+    map_margin: st.mapMargin,
+    template_map: templateMapProblem(gatesTemplate(st)),
+    reference_map: [referenceMapProblem(fs, st), ...referenceBeadProblems(fs, st).map((b) => `${b.bead}: ${b.reason}`)].filter(Boolean).join('; '),
+    align_notes: st.alignNotes.join(' '),
+    accepted: issues
+      .filter((i) => i.accepted)
+      .map((i) => `${i.well} ${i.flag}: ${i.accepted!.reason} (${i.accepted!.at})`)
+      .join(' | '),
     wells: W.length,
     beads: beads.length,
+    blank_choice: blankChoiceLabel(st.blankWells ?? 'names'),
+    blank_wells: blankWellsUsed.join('; '),
+    control: mode === 'control' ? 'beads-only blank' : isoMode ? 'isotype wells' : 'none',
+    ...(isoMode ? { isotype_wells: isotypeWellsUsed.join('; ') } : {}),
     order_rho: rho,
     layout_source: !lo ? 'none' : lo.source === 'csv' ? 'CSV or edited' : 'names of the experiment (.xit) and FCS files',
     donors: [...new Set(layout.map((r) => r.donor).filter(Boolean))].sort((a, z) => a.localeCompare(z, 'en', { numeric: true })).join(', '),
@@ -1167,20 +1788,27 @@ export function analyse(fs: PluginContext<MacsplexState>, st: MacsplexState): Re
       [asTemplate, 'gates_template'],
       [outdated, 'gates_outdated'],
       [refGone, 'reference_missing'],
+      [refNotSample, 'reference_not_sample'],
+      [!!refFailed, 'reference_failed'],
+      [issues.some((i) => i.flag === 'template_map'), 'template_map'],
+      [issues.some((i) => i.flag === 'reference_map'), 'reference_map'],
       [corrected.length > 0, 'gate_corrected'],
       [oldLayout, 'layout_other_samples'],
       [ownWells.length > 0, 'own_gate'],
       [!isConfirmed, 'gates_not_confirmed'],
       [comp.length > 0, 'compensated'],
+      [changed.length > 0, 'limits_changed'],
     ),
     compensation: comp.length ? comp.map((s) => `${normalizeWell(s.keywords['$SMNO'] ?? '') || s.name}: ${s.compensation!.name}`).join('; ') : 'none',
     files: W.map((w) => `${w.file} (${w.total_events} events, ${w.start_time})`).join(' | '),
     ...Object.fromEntries(Object.entries(L).map(([k, v]) => [`setting_${k}`, v])),
+    limits_changed: changed.join('; '),
     setting_reporter: reporterLabel(fs, st.reporter),
-    setting_normalization: tsp.join(', ') || 'off',
+    setting_normalization: mode === 'control' ? 'control well (blank)' : isoMode ? 'isotype wells' : tsp.join(', ') || 'off',
     setting_modelB: st.modelB ? 'on' : 'off',
+    ...(st.modelB ? { modelB_reference: 'isotype BEADS (REA control, mIgG1 control) in the same well, not isotype control wells' } : {}),
   };
-  return { wells: W, beads: B, summary: S, donors: DN, blanks: BL, run, notes };
+  return { wells: W, beads: B, summary: S, donors: DN, blanks: BL, run, notes, normalized, warning };
 }
 
 // ------------------------------------------------------------------ gating in steps (D2)
@@ -1260,13 +1888,13 @@ export function alignPolygon(
 }
 
 /**
- * Steps 1 and 2: the singles rectangle from the template, then every bead's template polygon, moved onto its bead
- * population in the reference well (mode 'auto', see alignPolygon) or as it is (mode 'template', validation). Gates
+ * Steps 1 and 2: the singles rectangle from the template, then every bead's template polygon, as a map moved onto the
+ * beads of the reference well (mode 'auto', see alignMap) or as it is (mode 'template', validation). Gates
  * are evaluated in linear space, exactly as the template. Replaces the plugin's earlier gates; one undo step.
  * Returns { error } (and changes nothing) when the template, a channel or the reference well is missing; otherwise
- * notes for single beads that could not be aligned.
+ * notes on the alignment, and a warning when the alignment is doubtful (flag reference_map).
  */
-export function createGates(fs: PluginContext<MacsplexState>, st: MacsplexState, referenceId: string): { error: string } | { notes: string[] } {
+export function createGates(fs: PluginContext<MacsplexState>, st: MacsplexState, referenceId: string): { error: string } | { notes: string[]; warning?: string } {
   const { head, beads: tBeads } = templateParts(st.template);
   if (!st.template || !head) return { error: 'The template has no single-bead rectangle at its top.' };
   if (!tBeads.length) return { error: `The template has no bead polygons under "${head.name}".` };
@@ -1279,7 +1907,15 @@ export function createGates(fs: PluginContext<MacsplexState>, st: MacsplexState,
   const ref = fs.samples().find((s) => s.id === referenceId);
   if (st.mode === 'auto' && !ref?.loaded)
     return { error: 'The reference well is not loaded (its FCS file is needed for the alignment). No gates were changed.' };
+  if (st.mode === 'auto' && tBeads.some((g) => ch(g.x) !== ch(tBeads[0].x) || ch(g.y) !== ch(tBeads[0].y)))
+    return { error: 'The bead gates use different channel pairs; the map can only be aligned as a whole. No gates were changed.' };
   const notes: string[] = [];
+  let referenceMap = '';
+  let close: [string, string][] = [];
+  let mapShift = '';
+  let mapMargin = '';
+  let alignNotes: string[] = [];
+  const referenceBeads: Record<string, string> = {};
   return fs.transaction(() => {
     if (st.singles && fs.populations().some((p) => p.id === st.singles)) fs.removePopulation(st.singles);
     const xs = head.points.map((p) => p[0]);
@@ -1290,31 +1926,45 @@ export function createGates(fs: PluginContext<MacsplexState>, st: MacsplexState,
     });
     const beads: Record<string, string> = {};
     const created: Record<string, GateGeom> = {};
-    const evCache = new Map<string, Float32Array | null>();
-    const ev = (c: string) => {
-      if (!evCache.has(c)) evCache.set(c, fs.events(referenceId, c, singles));
-      return evCache.get(c)!;
-    };
-    for (const g of tBeads) {
+    let moved: [number, number][][] | null = null;
+    if (st.mode === 'auto') {
+      const ex = fs.events(referenceId, ch(tBeads[0].x)!, singles) ?? new Float32Array(0);
+      const ey = fs.events(referenceId, ch(tBeads[0].y)!, singles) ?? new Float32Array(0);
+      const a = alignMap(tBeads, ex, ey, st.limits.veryLowEvents);
+      for (const f of a.few) referenceBeads[f.name] = `${f.events} events of its own in the reference well, common shift kept`;
+      for (const b of a.guarded) referenceBeads[b] = [referenceBeads[b], 'its own move went too far, common shift kept'].filter(Boolean).join('; ');
+      moved = a.polygons.map((p) => p.points);
+      if (a.fit) {
+        mapShift = `FITC ${a.fit.dx.toFixed(2)}, PE ${a.fit.dy.toFixed(2)} decades`;
+        notes.push(`Common shift of all bead gates: ${mapShift}; then all beads together onto their own events. The gates hold ${(100 * a.captured).toFixed(1)}% of the single beads of the reference well.`);
+        // a number only: no limit is set on it
+        const { margin, rival, score } = a.fit;
+        mapMargin = `${margin.toFixed(3)}${rival ? `; next best position FITC ${rival.dx.toFixed(2)}, PE ${rival.dy.toFixed(2)} decades holds ${rival.score} events, the chosen one ${score}` : ''}`;
+      }
+      alignNotes = a.notes;
+      close = a.close;
+      notes.push(...a.notes, ...a.order.notes);
+      referenceMap = [
+        ...(a.fit ? [] : ['no events to align on']),
+        ...(a.fit?.atEdge ? ['the common shift is at the border of the search range'] : []),
+        ...(templateMapProblem({ source: '', gates: [head, ...a.polygons.map((p) => ({ ...tBeads[0], ...p, parent: head.name }))] }) ? ['the aligned gates are not in the datasheet order'] : []),
+        ...(a.captured < st.limits.minCaptured ? [`the aligned gates hold only ${(100 * a.captured).toFixed(1)}% of the single beads of the reference well`] : []),
+      ].join('; ');
+    }
+    for (const [i, g] of tBeads.entries()) {
       const x = ch(g.x)!;
       const y = ch(g.y)!;
-      let pts = g.points.map((p) => [p[0], p[1]] as [number, number]);
-      if (st.mode === 'auto') {
-        const ex = ev(x);
-        const ey = ev(y);
-        const a = ex && ey ? alignPolygon(pts, ex, ey) : null;
-        if (!a) notes.push(`${g.name}: no events in the reference well; template position kept.`);
-        else if (a.refused) notes.push(`${g.name}: not aligned (${a.refused}); template position kept.`);
-        else if (a.n < 3) notes.push(`${g.name}: too few events near its template position in the reference well; template position kept.`);
-        else pts = a.points;
-      }
+      const pts = moved?.[i] ?? g.points.map((p) => [p[0], p[1]] as [number, number]);
       const gate: GateGeom = { type: 'polygon', x, y, points: pts, scales: { x: LIN, y: LIN }, strict: true };
       beads[g.name] = fs.addGate({ name: g.name, parent: singles, gate });
       created[g.name] = gate;
     }
     const gateSource = st.mode === 'template' ? VALIDATION : 'template aligned to the beads of the reference well';
-    fs.setState((s) => ({ ...(s ?? DEFAULT_STATE), ...st, gateTemplate: st.template, singles, beads, created, reference: referenceId, confirmed: null, gateSource }));
-    return { notes };
+    fs.setState((s) => ({ ...(s ?? DEFAULT_STATE), ...st, gateTemplate: st.template, singles, beads, created, reference: referenceId, confirmed: null, gateSource, mapShift, mapMargin, referenceMap, alignNotes, referenceBeads, accepted: [] }));
+    const made = { ...st, singles, beads, created, reference: referenceId, referenceBeads };
+    const named = referenceBeadProblems(fs, made).map((b) => b.bead);
+    const doubt = [referenceMap, pairText(close), named.length ? `look at ${named.join(', ')} (see the review list)` : ''].filter(Boolean).join('; ');
+    return { notes, ...(doubt ? { warning: `The alignment in the reference well is doubtful: ${doubt}. Check the gates; confirming them needs a reason.` } : {}) };
   });
 }
 
@@ -1429,6 +2079,93 @@ function headEvents(fs: PluginContext<MacsplexState>, t: Template, head: Templat
   return n;
 }
 
+export interface ReferenceCandidate {
+  id: string;
+  well: string;
+  role: Role;
+  failed: boolean;
+  loaded: boolean;
+  /** events in the template's single-bead rectangle */
+  singles: number;
+  /** events of the bead population with the fewest (see smallestPopulation) */
+  smallest: number;
+}
+
+/** "B2" before "B10" before "C1". */
+const wellOrder = (a: string, b: string) => a.localeCompare(b, 'en', { numeric: true });
+
+/** Roles a reference well may have: the reference only places the bead gates, so beads-only wells serve as well. */
+const referenceRole = (r: Role | undefined) => r === 'sample' || r === 'blank';
+
+/**
+ * The default reference well (method 2.1): among loaded, not failed wells with the role "sample" or "blank" the one
+ * whose smallest bead population has the most events; tie: the most single beads, then the first in well order. '' when
+ * there is none (other controls are never the default).
+ */
+export function defaultReference(wells: ReferenceCandidate[]): string {
+  const ok = wells.filter((w) => referenceRole(w.role) && !w.failed && w.loaded && Number.isFinite(w.singles) && Number.isFinite(w.smallest));
+  ok.sort((a, b) => b.smallest - a.smallest || b.singles - a.singles || wellOrder(a.well, b.well));
+  return ok[0]?.id ?? '';
+}
+
+const smallestCache = new WeakMap<Template, Map<string, number>>();
+
+/**
+ * Events of the smallest bead population of a well, before any gates are made: the template's bead polygons, all moved
+ * by the one common shift that holds the most of the well's single beads (fitOffset), and the fewest events counted in
+ * one of them. Kept per well and template.
+ */
+function smallestPopulation(fs: PluginContext<MacsplexState>, t: Template, head: TemplateGate, beads: TemplateGate[], sampleId: string): number {
+  if (!beads.length) return 0;
+  const smp = fs.samples().find((s) => s.id === sampleId);
+  const key = `${sampleId}\u0000${smp?.eventCount}\u0000${JSON.stringify(smp?.compensation ?? null)}`;
+  let perT = smallestCache.get(t);
+  if (!perT) smallestCache.set(t, (perT = new Map()));
+  const hit = perT.get(key);
+  if (hit !== undefined) return hit;
+  const [hx, hy, bx, by] = [head.x, head.y, beads[0].x, beads[0].y].map((c) => fs.events(sampleId, fs.findChannel(c) ?? ''));
+  if (!hx || !hy || !bx || !by) return NaN;
+  const [x0, x1, y0, y1] = rectOf(head);
+  const ex = new Float32Array(hx.length);
+  const ey = new Float32Array(hx.length);
+  let n = 0;
+  for (let i = 0; i < hx.length; i++)
+    if (hx[i] >= x0 && hx[i] < x1 && hy[i] >= y0 && hy[i] < y1) {
+      ex[n] = bx[i];
+      ey[n++] = by[i];
+    }
+  const X = ex.subarray(0, n);
+  const Y = ey.subarray(0, n);
+  const shift = fitOffset(beads.map((g) => ({ name: g.name, points: g.points as [number, number][] })), X, Y);
+  const counts = beads.map((g) => {
+    const px = Float64Array.from(g.points, (p) => p[0] * 10 ** (shift?.dx ?? 0));
+    const py = Float64Array.from(g.points, (p) => p[1] * 10 ** (shift?.dy ?? 0));
+    let m = 0;
+    for (let i = 0; i < X.length; i++) if (pointInPolygon(X[i], Y[i], px, py)) m++;
+    return m;
+  });
+  const v = Math.min(...counts);
+  perT.set(key, v);
+  return v;
+}
+
+/** The default reference well of the plate for the template in use (st.template); '' without a layout or template. */
+export function defaultReferenceOf(fs: PluginContext<MacsplexState>, st: MacsplexState): string {
+  const t = st.template;
+  const { head, beads } = templateParts(t);
+  const lo = layoutOf(fs, st);
+  if (!t || !head || !lo || lo.errors.length) return '';
+  const rows = new Map(lo.rows.map((r) => [r.well, r]));
+  return defaultReference(
+    fs.samples().flatMap((s) => {
+      const r = rows.get(normalizeWell(s.keywords['$SMNO'] ?? ''));
+      // only candidates have their events read
+      if (!r || !referenceRole(r.role) || r.failed || !s.loaded) return [];
+      return [{ id: s.id, well: r.well, role: r.role, failed: r.failed, loaded: s.loaded, singles: headEvents(fs, t, head, s.id), smallest: smallestPopulation(fs, t, head, beads, s.id) }];
+    }),
+  );
+}
+
 /**
  * Step 3: each bead's current gate against its template gate, in the reference well and summed over all loaded
  * wells. A missing population, missing events or a non-finite value is a failed check (`gate_check`), never a pass.
@@ -1471,6 +2208,7 @@ export function gateCheck(fs: PluginContext<MacsplexState>, st: MacsplexState): 
       flags: flags([!singlesOk, 'gate_missing'], [off(n, t), 'gate_check'], [corrected.includes(head.name), 'gate_corrected'], [own > 0, 'own_gate']),
     });
   }
+  const doubt = doubtfulBeads(fs, st);
   const rows = beads
     .filter((g) => st.beads[g.name])
     .map((g) => {
@@ -1499,6 +2237,7 @@ export function gateCheck(fs: PluginContext<MacsplexState>, st: MacsplexState): 
           [off(n, t.n) || off(med, t.median) || off(allC, allT.get(g.name) ?? NaN), 'gate_check'],
           [moved, 'gate_corrected'],
           [own > 0, 'own_gate'],
+          [doubt.has(g.name), 'reference_map'],
         ),
       };
     });
@@ -1553,6 +2292,9 @@ export const WELL_COLS: (keyof WellRow)[] = [
   'pct_assigned',
   'acq_order',
   'flags',
+  'captured',
+  'map_dx',
+  'map_dy',
 ];
 export const BEAD_COLS: (keyof BeadRow)[] = [
   'well',
@@ -1569,6 +2311,8 @@ export const BEAD_COLS: (keyof BeadRow)[] = [
   'model_B',
   'normalized',
   'flags',
+  'outside_singles',
+  'above_fsc',
 ];
 export const SUMMARY_COLS: (keyof SummaryRow)[] = ['group', 'donor', 'condition', 'bead', 'n', 'mean_A', 'sd_A', 'cv_A', 'mean_B', 'mean_normalized', 'min_events', 'flags'];
 export const DONOR_COLS: (keyof DonorRow)[] = [

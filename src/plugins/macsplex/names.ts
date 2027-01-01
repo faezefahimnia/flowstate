@@ -31,6 +31,8 @@ export interface WellName {
   reagents: string[];
   /** other CD numbers in the name ("CD235a"): a reagent only when a blank carries the same */
   cds: string[];
+  /** an isotype word that may describe the sample ("IgG depleted"): read as a sample, and reported */
+  isotypeUnsure: boolean;
   /** reporter dyes ("APC", "AF405") */
   dyes: string[];
   /** what is left: sample, donor, dose */
@@ -42,6 +44,10 @@ export interface AutoLayout {
   notes: string[];
   /** no name says blank: the first well of each staining was taken (v1.7) */
   byPosition?: boolean;
+  /** the notes that only say how the blanks were found: they no longer apply when blank wells are chosen by position */
+  blankNotes?: string[];
+  /** words that stopped "first well of each staining" (the plate has its shape); nothing was applied */
+  unrecognised?: string[];
 }
 
 const S = '[^A-Za-z0-9]'; // any separator
@@ -55,12 +61,14 @@ const REAGENTS: [string, RegExp][] = [
   ['CD143', re(`${L}CD${S}?143(?!\\d)`)],
   ['CD143', re(`${L}ACE(?![A-Za-z0-9])`)],
   ['Apotracker', re(`${L}apo${S}?tracker`)],
+  ['Apotracker', re(`${L}apo${S}?tra${R}`)], // "Apotra"; not "apotransferrin"
   ['Apotracker', re(`${L}apo(?:-?15(?!\\d))?${R}`)],
   ['Annexin V', re(`${L}(?:annexin|anx|ann(?=${S}?V${R}))(?:${S}?(?:V|A5)${R})?`)],
   ['Duramycin', re(`${L}du(?:e)?ra(?:mycin)?${R}`)],
   // streptavidin with a dye and nothing else; not "SA1" (a sample)
   ['SA', re(`${L}(?:streptavidin${R}|SA(?=${S}|4\\d\\d|6\\d\\d|$))`)],
-  ['Isotype', re(`${L}(?:isotype|iso|IgG\\d?[ab]?)${R}`)],
+  ['Isotype', re(`${L}(?:isotype|iso|(?:m${S}?)?IgG\\d?[ab]?)${R}`)],
+  ['Isotype', re(`${L}REA${S}?(?:control|ctrl)${R}`)],
 ];
 const DYES: [string, RegExp][] = [
   ['AF405', re(`(?<![A-Za-z0-9])(?:Alexa${S}*(?:Fluor)?${S}*F?|AF|A|F)?${S}?405(?!\\d)`)],
@@ -235,6 +243,10 @@ export function readWellName(names: string[], well: string, opt: NameOptions = {
   // "buffer" alone (with a staining) is a blank; with a donor or other words it is a sample in buffer
   const other = hits.length > 0 || x.cds.length > 0 || x.rest.some((w) => !/^\d+$/.test(w));
   const blank = x.blank || (x.buffer && !other);
+  // an isotype control well: the word "isotype", or another isotype name where no detection antibody is named and
+  // nothing says that the sample was depleted of IgG
+  const iso = x.reagents.includes('Isotype');
+  const isoClear = /isotype|iso[\s_-]*(?:control|ctrl)/i.test(text) || (!x.reagents.some((r) => r === 'TSPN' || r === 'CD143') && !/deplet|free|remov/i.test(text));
   return {
     text,
     key: x.key,
@@ -243,12 +255,56 @@ export function readWellName(names: string[], well: string, opt: NameOptions = {
     donor: one?.id ?? '',
     donorLabel: one?.label ?? '',
     donors: hits.map((h) => h.id),
-    role: x.setup ? 'empty' : blank ? 'blank' : x.unstained ? 'unstained' : 'sample',
+    role: x.setup ? 'empty' : blank ? 'blank' : x.unstained ? 'unstained' : iso && isoClear ? 'isotype_only' : 'sample',
+    isotypeUnsure: iso && !isoClear && !blank,
     reagents: x.reagents,
     cds: x.cds,
     dyes: x.dyes,
     rest: x.rest,
   };
+}
+
+/** antibodies read in APC unless the name gives them another dye */
+const APC_ANTIBODIES = ['TSPN', 'CD143'];
+
+/**
+ * Which dye a name gives each detection reagent. A dye belongs to the reagent right before it ("Apo 405"), else to the
+ * one right after it ("405 Apo"): between them only separators and words that say nothing, no "+" or "and".
+ */
+export function reagentDyes(text: string): { reagent: string; dyes: string[] }[] {
+  const spans = (list: [string, RegExp][], t: string) =>
+    list.flatMap(([name, r]) =>
+      [...t.matchAll(new RegExp(r.source, r.flags))].map((m) => {
+        // a dye match may begin with the sign before it
+        const lead = m[0].length - m[0].replace(/^[^A-Za-z0-9]+/, '').length;
+        return { name, from: m.index! + lead, to: m.index! + m[0].length };
+      }),
+    );
+  let found = spans(REAGENTS.filter(([n]) => n !== 'SA'), text);
+  if (!found.length) found = spans(REAGENTS.filter(([n]) => n === 'SA'), text);
+  // the reagent words are masked, so that "apo405" gives the dye
+  const masked = found.reduce((t, s) => t.slice(0, s.from) + '\u0001'.repeat(s.to - s.from) + t.slice(s.to), text);
+  const dyes = new Map<string, Set<string>>(found.map((s) => [s.name, new Set<string>()]));
+  const joins = (from: number, to: number) =>
+    wordsOf(masked.slice(from, to).replace(/[+&,/]/g, ' and ').replaceAll('\u0001', ' ')).every((w) => !isWord(w) ? w !== '+' : NOISE.has(w.toLowerCase()));
+  for (const d of spans(DYES, masked)) {
+    const before = found.filter((s) => s.to <= d.from).sort((a, b) => b.to - a.to)[0];
+    const after = found.filter((s) => s.from >= d.to).sort((a, b) => a.from - b.from)[0];
+    const owner = before && joins(before.to, d.from) ? before : after && joins(d.to, after.from) ? after : undefined;
+    if (owner) dyes.get(owner.name)!.add(d.name);
+  }
+  return [...dyes].map(([reagent, v]) => ({ reagent, dyes: [...v] }));
+}
+
+/**
+ * Of a name whose dyes are all read in another detector than `channelDye`: can anything in it still be read there?
+ * 'yes' an antibody that is APC by default; 'unsaid' only reagents whose dye the name does not give (listed); 'no'.
+ */
+export function readableBeside(text: string, channelDye: string): { read: 'yes' | 'unsaid' | 'no'; unsaid: string[] } {
+  const r = reagentDyes(text).filter((x) => !x.dyes.length);
+  if (channelDye === 'APC' && r.some((x) => APC_ANTIBODIES.includes(x.reagent))) return { read: 'yes', unsaid: [] };
+  const unsaid = r.filter((x) => !APC_ANTIBODIES.includes(x.reagent)).map((x) => x.reagent);
+  return { read: unsaid.length ? 'unsaid' : 'no', unsaid };
 }
 
 const stainLabel = (x: { reagents: string[]; dyes: string[] }) => [x.reagents.join(' + '), x.dyes.length ? `(${x.dyes.join(' + ')})` : ''].filter(Boolean).join(' ');
@@ -314,7 +370,7 @@ export function layoutFromNames(
       return {
         well: w.well,
         role: x.role,
-        sample_id: x.role === 'sample' || x.role === 'unstained' ? x.rest.join(' ') : '',
+        sample_id: x.role === 'sample' || x.role === 'unstained' || x.role === 'isotype_only' ? x.rest.join(' ') : '',
         condition: [group(x), x.text].filter(Boolean).join(' '),
         dose: '',
         replicate_group: '',
@@ -328,6 +384,11 @@ export function layoutFromNames(
   const named = (r: LayoutRow) => !!I(r).text || I(r).donors.length > 0;
   const unnamed = rows.filter((r) => !named(r)).map((r) => r.well);
   if (unnamed.length) notes.push(`Only a default name, so nothing is known about the well: ${unnamed.join(', ')}.`);
+
+  const isotypes = rows.filter((r) => r.role === 'isotype_only').map((r) => r.well);
+  if (isotypes.length) notes.push(`Read as isotype control wells (role isotype_only) by their names: ${isotypes.join(', ')}.`);
+  const unsure = rows.filter((r) => I(r).isotypeUnsure).map((r) => r.well);
+  if (unsure.length) notes.push(`An isotype word beside a detection antibody or a depletion, read as a sample: ${unsure.join(', ')}. For an isotype control well set the role isotype_only.`);
 
   const several = rows.filter((r) => I(r).donors.length > 1);
   if (several.length) notes.push(`Several donors in one name, none was used: ${several.map((r) => `${r.well} (${I(r).donors.join(', ')})`).join(', ')}.`);
@@ -347,12 +408,12 @@ export function layoutFromNames(
    * else (no sample, donor or other word), each staining has one name, in unbroken runs of 4 or more wells (beads only and 3
    * replicates) along a row or a column. Null for anything else: runs of 3 are more likely 3 replicates.
    */
-  function firstWells(): Map<LayoutRow, string> | null {
+  function firstWells(anyWords = false): Map<LayoutRow, string> | null {
     const groups = [...byName.values()];
-    if (!groups.length || donors.size || rows.some((r) => r.role !== 'sample' || !named(r) || !/^[A-P]\d+$/.test(r.well))) return null;
+    if (!groups.length || donors.size || rows.some((r) => (r.role !== 'sample' && r.role !== 'isotype_only') || !named(r) || !/^[A-P]\d+$/.test(r.well))) return null;
     const stains = groups.map((g) => stainLabel(I(g[0])) || I(g[0]).key);
-    if (new Set(stains).size !== stains.length) return null;
-    if (groups.some((g) => !I(g[0]).reagents.length || I(g[0]).rest.some((w) => !/^CD$/i.test(w)))) return null;
+    if (!anyWords && new Set(stains).size !== stains.length) return null;
+    if (!anyWords && groups.some((g) => !I(g[0]).reagents.length || I(g[0]).rest.some((w) => !/^CD$/i.test(w)))) return null;
     const out = new Map<LayoutRow, string>();
     for (const g of groups) {
       const down = new Set(g.map((r) => col(r.well))).size === 1;
@@ -361,7 +422,11 @@ export function layoutFromNames(
       const s = [...g].sort((a, b) => line(a) - line(b) || pos(a) - pos(b));
       const runs: LayoutRow[][] = [];
       s.forEach((r, i) => (i && line(r) === line(s[i - 1]) && pos(r) - pos(s[i - 1]) === 1 ? runs[runs.length - 1].push(r) : runs.push([r])));
-      if (runs.some((r) => r.length < 4)) return null;
+      // isotype wells often have no blank of their own: a short run of them is left as it is
+      if (runs.some((r) => r.length < 4)) {
+        if (g.every((r) => r.role === 'isotype_only')) continue;
+        return null;
+      }
       for (const r of runs) out.set(r[0], `blank ${I(r[0]).text}`);
     }
     return out;
@@ -395,16 +460,20 @@ export function layoutFromNames(
   if (open.length)
     notes.push(`Names that differ only in a last number are kept as different samples: ${open.join(', ')}. For replicates use the same name or "rep1", "rep2".`);
 
+  const blankNotes: string[] = [];
+  const blankNote = (n: string) => (notes.push(n), blankNotes.push(n));
+
   // no name says blank: many plates start each staining with its beads-only well ("TSPN" in A1 to A4, A1 without EVs)
   if (firstIsBlank && !rows.some((r) => r.role === 'blank')) {
     const first = firstWells();
     if (first) {
       for (const [r, name] of first) Object.assign(r, { role: 'blank', replicate_group: '', sample_id: '', blank_group: name });
-      for (const g of byName.values()) for (const r of g) r.blank_group = `blank ${I(r).text}`;
-      notes.push(
+      const withBlank = new Set([...first.values()]);
+      for (const g of byName.values()) for (const r of g) if (r.role !== 'blank' && withBlank.has(`blank ${I(r).text}`)) r.blank_group = `blank ${I(r).text}`;
+      blankNote(
         `No name says "blank". The first well of each staining was taken as its beads-only well, by position: ${[...first.keys()].map((r) => r.well).join(', ')}. Compare with the bench sheet, or write "Blank" into these names.`,
       );
-      return { rows, notes, byPosition: true };
+      return { rows, notes, blankNotes, byPosition: true };
     }
   }
 
@@ -412,8 +481,10 @@ export function layoutFromNames(
   const blanks = rows.filter((r) => r.role === 'blank');
   const samples = rows.filter((r) => r.role === 'sample' && named(r));
   if (!blanks.length) {
-    if (samples.length) notes.push('No blank well found in the names (blank, beads only, buffer, no EV): no blank subtraction. Write "Blank" into the names of the beads-only wells, or set their role in the table.');
-    return { rows, notes };
+    if (samples.length) blankNote('No blank well found in the names (blank, beads only, buffer, no EV). Choose them under "Beads-only (blank) wells", or write "Blank" into their names.');
+    // the plate has the shape of "first well of each staining", but a name has a word that is not known: name it
+    const words = firstIsBlank && firstWells(true) ? uniq([...byName.values()].flatMap((g) => I(g[0]).rest.filter((w) => !/^CD$/i.test(w)))) : [];
+    return { rows, notes, blankNotes, ...(words.length ? { unrecognised: words } : {}) };
   }
   const blankCds = new Set(blanks.flatMap((b) => I(b).cds));
   const unknownStains = stainWords(rows.map(I));
@@ -454,10 +525,10 @@ export function layoutFromNames(
       const p = byCol ?? clean('row');
       if (p) {
         rows = p.map((r) => (r.role === 'sample' || r.role === 'blank' ? r : { ...r, blank_group: '' }));
-        notes.push(`The blank names do not say a staining: blanks were paired by position (same plate ${byCol ? 'column' : 'row'}). Check them.`);
-      } else notes.push(`The blank names do not say a staining and the position is not clear: no blank was assigned (${blanks.map((b) => b.well).join(', ')}).`);
+        blankNote(`The blank names do not say a staining: blanks were paired by position (same plate ${byCol ? 'column' : 'row'}). Check them.`);
+      } else blankNote(`The blank names do not say a staining and the position is not clear: no blank was assigned (${blanks.map((b) => b.well).join(', ')}).`);
     }
-    return { rows, notes };
+    return { rows, notes, blankNotes };
   }
 
   const missing = new Map<string, string[]>();
@@ -466,7 +537,7 @@ export function layoutFromNames(
   const used = new Set<string>();
   for (const r of rows) {
     if (r.role === 'blank') r.blank_group = kindOf(r).name;
-    if (r.role !== 'sample' || !named(r)) continue;
+    if ((r.role !== 'sample' && r.role !== 'isotype_only') || !named(r)) continue;
     const s = kindOf(r);
     const dyeScore = (k: Kind) => (same(k.dyes, s.dyes) ? 2 : !k.dyes.length || !s.dyes.length ? 1 : subset(k.dyes, s.dyes) || subset(s.dyes, k.dyes) ? 0 : -1);
     const fit = [...kinds.values()].filter((k) => same(k.reagents, s.reagents) && dyeScore(k) >= 0 && subset(k.words, s.words) && subset(s.words.filter((w) => unknownStains.has(w)), k.words)).map((k) => ({ k, v: k.words.length * 10 + dyeScore(k) }));
@@ -478,9 +549,9 @@ export function layoutFromNames(
     } else if (!top.length) add(missing, [stainOf(r), ...s.words.filter((w) => unknownStains.has(w))].filter(Boolean).join(' + ') || 'no staining in the name', r.well);
     else add(unclear, `${stainOf(r)}: ${top.map((x) => x.k.name).join(' or ')}`, r.well);
   }
-  for (const [k, w] of missing) notes.push(`No blank for ${k}: ${w.join(', ')}. Not blank-subtracted.`);
-  for (const [k, w] of unclear) notes.push(`Several blanks fit ${k} (${w.join(', ')}). Not blank-subtracted.`);
+  for (const [k, w] of missing) blankNote(`No blank for ${k}: ${w.join(', ')}. Not blank-subtracted.`);
+  for (const [k, w] of unclear) blankNote(`Several blanks fit ${k} (${w.join(', ')}). Not blank-subtracted.`);
   const idle = [...kinds.keys()].filter((k) => !used.has(k));
-  if (idle.length) notes.push(`Blanks without samples: ${idle.join(', ')}.`);
-  return { rows, notes };
+  if (idle.length) blankNote(`Blanks without samples: ${idle.join(', ')}.`);
+  return { rows, notes, blankNotes };
 }

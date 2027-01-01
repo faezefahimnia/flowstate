@@ -1,22 +1,34 @@
 // MACSPlex plugin: bead gating from a CytExpert template in checked steps (with a well-by-well bead plot as in
-// CytExpert), blank subtraction, tetraspanin normalization, replicate summaries and QC flags, following the method
-// specification v1.1 (see README.md). The calculations are in compute.ts; this file is the page.
+// CytExpert), blank subtraction, normalisation to the control well, replicate summaries and QC flags, following the
+// method specification v2.0 (see README.md). The calculations are in compute.ts; this file is the page.
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { PLUGIN_API_VERSION, type FlowStatePlugin, type GateGeom, type PluginContext, type PluginPageProps } from '../api';
+import { closePairs } from './beadmap';
+import { blankChoiceLabel, isotypeWarning, normalizedTable, pairIsotypes } from './control';
+import { exportSheets, exportWorkbook, sheetRows } from './export';
 import { ISOTYPES, TETRASPANINS, unknownBeadNames } from './beads';
 import {
+  acceptIssue,
   analyse,
   BEAD_COLS,
-  BLANK_COLS,
   alignPolygon,
+  blankWarning,
+  columnsFor,
+  normalizeModeOf,
   createGates,
   DEFAULT_LIMITS,
   DEFAULT_STATE,
+  defaultReferenceOf,
   DONOR_COLS,
+  failedReference,
   layoutOf,
+  mapIssues,
+  referenceMapProblem,
+  gatesTemplate,
+  openIssues,
+  templateMapProblem,
   GATE_COLS,
   gateCheck,
-  gatePoints,
   gatesConfirmed,
   gatesOutdated,
   gateSignature,
@@ -37,7 +49,9 @@ import {
   WELL_COLS,
   type LayoutRow,
   type Limits,
+  type MapIssue,
   type MacsplexState,
+  type NormalizeMode,
   type Role,
   type Template,
 } from './compute';
@@ -131,7 +145,7 @@ function OpenFile({ fs, label, accept, onFile }: { fs: Fs; label: string; accept
 }
 
 /** A text input that keeps what is typed and saves it on blur or Enter (so "12." or a trailing space survive typing). */
-function DraftInput({ value, onSave, width, label }: { value: string; onSave: (v: string) => void; width: number; label: string }) {
+function DraftInput({ value, onSave, width, label, placeholder }: { value: string; onSave: (v: string) => void; width: number; label: string; placeholder?: string }) {
   const [draft, setDraft] = useState<string | null>(null);
   const save = () => {
     if (draft !== null && draft !== value) onSave(draft);
@@ -142,6 +156,7 @@ function DraftInput({ value, onSave, width, label }: { value: string; onSave: (v
       className="inp"
       style={{ width }}
       aria-label={label}
+      placeholder={placeholder}
       value={draft ?? value}
       onChange={(e) => setDraft(e.target.value)}
       onBlur={save}
@@ -201,6 +216,11 @@ function TemplateCard({ fs, s, update }: { fs: Fs; s: MacsplexState; update: (p:
         {s.template ? `Template: ${names.length} beads from ${s.template.source}.` : 'No template yet.'}
         {unknown.length ? ` Not kit bead names (kept as they are): ${unknown.join(', ')}.` : ''}
       </p>
+      {templateMapProblem(s.template) && (
+        <p className="hint" style={{ color: WARN }}>
+          Bead names do not fit the datasheet order (template_map): {templateMapProblem(s.template)}. Check the names in the experiment.
+        </p>
+      )}
       {s.template?.notes?.map((n) => (
         <p key={n} className="hint" style={{ color: WARN }}>
           {n}
@@ -292,32 +312,80 @@ function TemplateCard({ fs, s, update }: { fs: Fs; s: MacsplexState; update: (p:
 
 // ------------------------------------------------------------------ 2. layout
 
+/** Results are empty for want of a blank: said where it cannot be passed over. */
+function Warning({ text }: { text: string }) {
+  if (!text) return null;
+  return (
+    <p role="alert" style={{ margin: 0, padding: '8px 10px', border: `2px solid ${WARN}`, borderRadius: 6, color: WARN, fontWeight: 600 }}>
+      {text}
+    </p>
+  );
+}
+
+/** Which wells are beads only: as the layout says, or chosen by position (v2.0). */
+function BlankChoiceSelect({ s, rows, update }: { s: MacsplexState; rows: LayoutRow[]; update: (p: Partial<MacsplexState>) => void }) {
+  const choice = s.blankWells ?? 'names';
+  const [kind, at] = choice.split(':');
+  const wells = rows.flatMap((r) => r.well.match(/^([A-P])(\d+)$/) ?? []);
+  const cols = [...new Set(rows.flatMap((r) => r.well.match(/^[A-P](\d+)$/)?.[1] ?? []))].sort((a, b) => Number(a) - Number(b));
+  const lines = [...new Set(rows.flatMap((r) => r.well.match(/^([A-P])\d+$/)?.[1] ?? []))].sort();
+  const pick = (k: string) => update({ blankWells: k === 'column' ? `column:${cols[0]}` : k === 'row' ? `row:${lines[0]}` : k });
+  return (
+    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+      <b>Beads-only (blank) wells</b>
+      <select className="inp" style={{ width: 'auto' }} aria-label="Beads-only wells" value={kind} disabled={!wells.length && kind === 'names'} onChange={(e) => pick(e.target.value)}>
+        <option value="names">{blankChoiceLabel('names')}</option>
+        <option value="first">{blankChoiceLabel('first')}</option>
+        <option value="last">{blankChoiceLabel('last')}</option>
+        <option value="column">one plate column</option>
+        <option value="row">one plate row</option>
+      </select>
+      {(kind === 'column' || kind === 'row') && (
+        <select className="inp" style={{ width: 'auto' }} aria-label={`Blank plate ${kind}`} value={at} onChange={(e) => update({ blankWells: `${kind}:${e.target.value}` })}>
+          {(kind === 'column' ? cols : lines).map((v) => (
+            <option key={v}>{v}</option>
+          ))}
+        </select>
+      )}
+      <span className="hint">beads with buffer and staining reagent, no sample; each sample is paired with the one of its own staining</span>
+    </div>
+  );
+}
+
 const ROLE_OPTIONS: Role[] = ['sample', 'blank', 'unstained', 'sa_control', 'isotype_only', 'empty'];
 
 function LayoutCard({ fs, s, revision, update }: { fs: Fs; s: MacsplexState; revision: number; update: (p: Partial<MacsplexState>) => void }) {
   const lay = useMemo(() => layoutOf(fs, s), [fs, s, revision]);
   const rows = lay?.rows ?? [];
   const auto = lay?.source === 'names';
+  const isotypes = pairIsotypes(rows);
   const donors = [...new Set(rows.map((r) => r.donor).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'en', { numeric: true }));
   // a change by hand turns the automatic layout into an edited one
   const layoutFor = () => fs.samples().map((x) => x.id);
-  const set = (next: LayoutRow[]) => update({ layoutText: layoutToCsv(next), layoutFor: layoutFor() });
+  // the rows shown already hold any blank wells chosen by position, so an edit keeps them and the choice goes back
+  const set = (next: LayoutRow[]) => update({ layoutText: layoutToCsv(next), layoutFor: layoutFor(), blankWells: 'names' });
   const edit = (i: number, p: Partial<LayoutRow>) => set(rows.map((r, k) => (k === i ? { ...r, ...p } : r)));
-  const cell = (i: number, key: 'donor' | 'sample_id' | 'condition' | 'dose' | 'replicate_group' | 'blank_group', w = 110) => (
-    <DraftInput width={w} label={`${rows[i].well} ${key}`} value={rows[i][key]} onSave={(v) => edit(i, { [key]: v.trim() })} />
+  const cell = (i: number, key: 'donor' | 'sample_id' | 'condition' | 'dose' | 'replicate_group' | 'blank_group' | 'isotype_group', w = 110) => (
+    <DraftInput
+      width={w}
+      label={`${rows[i].well} ${key}`}
+      value={rows[i][key] ?? ''}
+      placeholder={key === 'isotype_group' ? isotypes.of.get(rows[i].well) : undefined}
+      onSave={(v) => edit(i, { [key]: v.trim() })}
+    />
   );
   return (
     <Card
       title="2. Plate layout"
       right={
         <>
-          <OpenFile fs={fs} label="Open layout CSV…" accept=".csv,.txt,.tsv" onFile={(_n, bytes) => update({ layoutText: decodeText(bytes), layoutFor: layoutFor() })} />
+          <OpenFile fs={fs} label="Open layout CSV…" accept=".csv,.txt,.tsv" onFile={(_n, bytes) => update({ layoutText: decodeText(bytes), layoutFor: layoutFor(), blankWells: 'names' })} />
           <button
             className="btn sm"
             disabled={!rows.length}
             onClick={() =>
               void fs.saveCsv('macsplex-layout', [
-                ['well', 'role', 'sample_id', 'condition', 'dose', 'replicate_group', 'blank_group', 'planned_volume_uL', 'failed', 'donor'],
+                ['well', 'role', 'sample_id', 'condition', 'dose', 'replicate_group', 'blank_group', 'planned_volume_uL', 'failed', 'donor', 'isotype_group'],
                 ...rows.map((r) => [
                   r.well,
                   r.role,
@@ -329,6 +397,7 @@ function LayoutCard({ fs, s, revision, update }: { fs: Fs; s: MacsplexState; rev
                   r.planned_volume_uL,
                   r.failed ? 'yes' : '',
                   r.donor,
+                  r.isotype_group ?? '',
                 ]),
               ])
             }
@@ -350,7 +419,7 @@ function LayoutCard({ fs, s, revision, update }: { fs: Fs; s: MacsplexState; rev
             value={s.plannedVolume === null ? '' : String(s.plannedVolume)}
             onSave={(v) => {
               const n = v.trim() === '' ? null : Number(v.replace(',', '.'));
-              if (n === null || Number.isFinite(n)) update({ plannedVolume: n, ...(auto || !rows.length ? {} : { layoutText: layoutToCsv(rows.map((r) => ({ ...r, planned_volume_uL: n }))), layoutFor: layoutFor() }) });
+              if (n === null || Number.isFinite(n)) update({ plannedVolume: n, ...(auto || !rows.length ? {} : { layoutText: layoutToCsv(rows.map((r) => ({ ...r, planned_volume_uL: n }))), layoutFor: layoutFor(), blankWells: 'names' }) });
               else fs.notify(`"${v}" is not a number.`, 'error');
             }}
           />
@@ -369,7 +438,7 @@ function LayoutCard({ fs, s, revision, update }: { fs: Fs; s: MacsplexState; rev
           … in the same row
         </button>
         {rows.length > 0 && (
-          <button className="btn sm" onClick={() => update({ layoutText: '', tubes: null })}>
+          <button className="btn sm" onClick={() => update({ layoutText: '', tubes: null, blankWells: 'names' })}>
             Clear
           </button>
         )}
@@ -381,6 +450,8 @@ function LayoutCard({ fs, s, revision, update }: { fs: Fs; s: MacsplexState; rev
             ? `${rows.length} wells, ${auto ? 'read from the names in the experiment (.xit) and the FCS files' : 'from a CSV or edited by hand'}. ${new Set(rows.filter((r) => r.role === 'blank').map((r) => r.blank_group)).size} blank group(s), ${new Set(rows.map((r) => r.replicate_group).filter(Boolean)).size} replicate group(s). ${donors.length ? `${donors.length} donor(s): ${donors.join(', ')}.` : 'No donors in the names ("Donor 1", "D1", "HD1", "Patient 1", or your own labels).'}`
             : 'No layout: results show medians only. Open the CytExpert .xit (above) or a layout CSV, or read it from the names of the FCS files.'}
       </p>
+      <BlankChoiceSelect s={s} rows={rows} update={update} />
+      <Warning text={normalizeModeOf(s) === 'isotype' ? isotypeWarning(rows, isotypes) : blankWarning(lay)} />
       {lay?.notes.map((n) => (
         <p key={n} className="hint" style={{ color: WARN }}>
           {n}
@@ -391,7 +462,7 @@ function LayoutCard({ fs, s, revision, update }: { fs: Fs; s: MacsplexState; rev
           <table className="data">
             <thead>
               <tr>
-                {['well', 'role', 'donor', 'condition', 'dose', 'replicate_group', 'blank_group', 'sample_id', 'µL', 'failed'].map((h) => (
+                {['well', 'role', 'donor', 'condition', 'dose', 'replicate_group', 'blank_group', 'isotype_group', 'sample_id', 'µL', 'failed'].map((h) => (
                   <th key={h} className={h === 'well' ? 'left' : undefined}>
                     {h}
                   </th>
@@ -420,6 +491,7 @@ function LayoutCard({ fs, s, revision, update }: { fs: Fs; s: MacsplexState; rev
                   <td>{cell(i, 'dose', 60)}</td>
                   <td>{cell(i, 'replicate_group', 230)}</td>
                   <td>{cell(i, 'blank_group', 260)}</td>
+                  <td>{r.role === 'sample' || r.role === 'isotype_only' ? cell(i, 'isotype_group', 110) : null}</td>
                   <td>{cell(i, 'sample_id', 80)}</td>
                   <td>
                     <DraftInput
@@ -451,15 +523,19 @@ function LayoutCard({ fs, s, revision, update }: { fs: Fs; s: MacsplexState; rev
 function GatingCard({ fs, s, revision, update }: { fs: Fs; s: MacsplexState; revision: number; update: (p: Partial<MacsplexState>) => void }) {
   const samples = useMemo(() => fs.samples().filter((x) => x.loaded), [fs, revision]);
   const [ref, setRef] = useState('');
-  const defaultRef = useMemo(() => [...samples].sort((a, b) => b.eventCount - a.eventCount)[0]?.id ?? '', [samples]);
+  const defaultRef = useMemo(() => defaultReferenceOf(fs, s), [fs, s, revision]);
   const isLoaded = (id: string | null | undefined) => !!id && samples.some((x) => x.id === id);
   const refId = isLoaded(ref) ? ref : isLoaded(s.reference) ? s.reference! : defaultRef;
   const [shown, setShown] = useState('');
-  const shownId = shown && samples.some((x) => x.id === shown) ? shown : refId;
+  const shownId = shown && samples.some((x) => x.id === shown) ? shown : refId || (samples[0]?.id ?? '');
   const [bead, setBead] = useState('');
   const check = useMemo(() => gateCheck(fs, s), [fs, s, revision]);
   const sig = useMemo(() => gateSignature(fs, s), [fs, s, revision]);
   const wells = useMemo(() => wellInfo(fs, s), [fs, s, revision]);
+  const issues = useMemo(() => mapIssues(fs, s), [fs, s, revision]);
+  const open = openIssues(issues);
+  const doubt = useMemo(() => referenceMapProblem(fs, s), [fs, s, revision]);
+  const refFailed = useMemo(() => failedReference(fs, s), [fs, s, revision]);
   const outdated = gatesOutdated(s);
   const confirmed = useMemo(() => gatesConfirmed(fs, s), [fs, s, revision]);
   const realign = () => {
@@ -472,6 +548,17 @@ function GatingCard({ fs, s, revision, update }: { fs: Fs; s: MacsplexState; rev
     const a = alignPolygon(g.points as [number, number][], ex, ey);
     if (a.refused) return fs.notify(`${bead}: not aligned (${a.refused}).`, 'error');
     if (a.n < 3) return fs.notify(`${bead}: too few events near the gate in this well.`, 'error');
+    // not onto the neighbour: closer to another gate than half the template distance is refused
+    const others = Object.entries(s.beads).flatMap(([name, pid]) => {
+      const o = name === bead ? undefined : fs.populations().find((p) => p.id === pid)?.gate;
+      return o?.type === 'polygon' ? [{ name, points: o.points as [number, number][] }] : [];
+    });
+    const near = closePairs(templateParts(gatesTemplate(s)).beads, [{ name: bead, points: a.points }, ...others]).filter(([p]) => p === bead);
+    if (near.length)
+      return fs.notify(
+        `${bead}: not aligned, it would come closer than half the template distance to ${near.map(([, q]) => q).join(', ')}. Drag it by hand if its beads are there.`,
+        'error',
+      );
     fs.setGate(id, { ...g, points: a.points }); // the shared gate: every well
     fs.notify(`${bead} aligned to its beads in this well (moved ${a.dx.toFixed(3)}, ${a.dy.toFixed(3)} decades); applied to all wells.`, 'success');
   };
@@ -497,6 +584,7 @@ function GatingCard({ fs, s, revision, update }: { fs: Fs; s: MacsplexState; rev
       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
         <b>Reference well</b>
         <select className="inp" style={{ width: 'auto', maxWidth: 260 }} aria-label="Reference well" value={refId} onChange={(e) => setRef(e.target.value)}>
+          {!refId && <option value="">Choose a well…</option>}
           {samples.map((x) => (
             <option key={x.id} value={x.id}>
               {x.name}
@@ -509,23 +597,52 @@ function GatingCard({ fs, s, revision, update }: { fs: Fs; s: MacsplexState; rev
           onClick={() => {
             const r = createGates(fs, s, refId);
             if ('error' in r) fs.notify(r.error, 'error');
-            else
+            else {
+              if (r.warning) fs.notify(r.warning, 'error');
               fs.notify(
                 r.notes.length ? r.notes.join(' ') : 'Gates created (one undo removes them). Now check the wells.',
                 r.notes.length ? 'info' : 'success',
               );
+            }
           }}
         >
           {s.singles ? 'Re-create gates' : 'Create gates'}
         </button>
       </div>
+      {!refId && !!s.template && samples.length > 0 && (
+        <p className="hint" style={{ color: WARN }}>
+          No default reference well: no loaded, usable well has the role "sample" or "blank" in the plate layout. Read or open the layout, or choose a well by hand.
+        </p>
+      )}
       {outdated && (
         <p className="hint" style={{ color: WARN }}>
           Another template was opened after these gates were made. The results still use the old gates: re-create them.
         </p>
       )}
+      {refFailed && (
+        <p className="hint" style={{ color: WARN }}>
+          The reference well {refFailed} of these gates is marked failed. Choose another reference well above and press "Re-create gates".
+        </p>
+      )}
       {s.singles && (
         <>
+          {s.mapShift && <p className="hint">Common shift of all bead gates against the template: {s.mapShift}.</p>}
+          {s.mapMargin && (
+            <p className="hint" title="1 minus the events at the next best position (more than 0.15 decades away) divided by the events at the chosen shift. No limit is set.">
+              Margin of the common shift: {s.mapMargin}.
+            </p>
+          )}
+          {doubt && (
+            <p className="hint" style={{ color: WARN }}>
+              The gates are doubtful (reference_map): {doubt}.
+            </p>
+          )}
+          {s.alignNotes.map((n) => (
+            <p key={n} className="hint" style={{ color: WARN }}>
+              Alignment: {n}
+            </p>
+          ))}
+          <ReviewList fs={fs} s={s} issues={issues} update={update} onShow={setShown} />
           <p className="hint">
             Check every well: click a well in the plate map to show its beads. If a gate has shifted, drag it onto its bead, or select it and align it in this
             well (alignment corrects shifts up to about a third of a gate's width). Both change the shared gate, so every well gets the same gate (as "apply to
@@ -580,9 +697,14 @@ function GatingCard({ fs, s, revision, update }: { fs: Fs; s: MacsplexState; rev
                 <span className="hint">
                   {confirmed ? `Gate set confirmed ${s.confirmed!.at}.` : s.confirmed ? 'Gates changed since the confirmation.' : 'Not confirmed yet.'}
                 </span>
+                {open.length > 0 && (
+                  <span className="hint" style={{ color: WARN }}>
+                    {open.length} item(s) in the review list need a decision.
+                  </span>
+                )}
                 <button
                   className="btn sm"
-                  disabled={!check.length || confirmed || outdated}
+                  disabled={!check.length || confirmed || outdated || open.length > 0}
                   onClick={() => update({ confirmed: { at: new Date().toISOString().slice(0, 16).replace('T', ' '), signature: sig } })}
                 >
                   Confirm gate set
@@ -604,6 +726,79 @@ function GatingCard({ fs, s, revision, update }: { fs: Fs; s: MacsplexState; rev
   );
 }
 
+/** Doubtful wells first: look at each, then mark it failed or keep it with a typed reason. */
+function ReviewList({ fs, s, issues, update, onShow }: { fs: Fs; s: MacsplexState; issues: MapIssue[]; update: (p: Partial<MacsplexState>) => void; onShow: (id: string) => void }) {
+  const [reasons, setReasons] = useState<Record<string, string>>({});
+  if (!issues.length) return <p className="hint">Bead map: every loaded well fits the plate gates.</p>;
+  const lay = layoutOf(fs, s);
+  const markFailed = (well: string) => {
+    if (!lay) return;
+    update({ layoutText: layoutToCsv(lay.rows.map((r) => (r.well === well ? { ...r, failed: true } : r))), layoutFor: fs.samples().map((x) => x.id), blankWells: 'names' });
+  };
+  return (
+    <div className="tbl-wrap" style={{ maxHeight: 260, overflow: 'auto' }}>
+      <table className="data">
+        <thead>
+          <tr>
+            {['well or bead', 'flag', 'what was found', 'decision'].map((h) => (
+              <th key={h} className="left">
+                {h}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {issues.map((i) => {
+            const key = `${i.well} ${i.flag}`;
+            return (
+              <tr key={key}>
+                <td className="left">
+                  {i.sampleId ? (
+                    <button className="btn sm" onClick={() => onShow(i.sampleId)}>
+                      {i.well}
+                    </button>
+                  ) : (
+                    i.well
+                  )}
+                </td>
+                <td className="left">{i.flag}</td>
+                <td className="left">{i.reason}</td>
+                <td className="left">
+                  {i.failed ? (
+                    'marked failed'
+                  ) : i.accepted ? (
+                    `accepted ${i.accepted.at}: ${i.accepted.reason}`
+                  ) : (
+                    <span style={{ display: 'flex', gap: 4 }}>
+                      <input className="inp" aria-label={`Reason for ${key}`} placeholder="reason" value={reasons[key] ?? ''} onChange={(e) => setReasons({ ...reasons, [key]: e.target.value })} />
+                      <button
+                        className="btn sm"
+                        disabled={!reasons[key]?.trim()}
+                        onClick={() => {
+                          const r = acceptIssue(fs, s, i.well, i.flag, reasons[key] ?? '');
+                          if ('error' in r) fs.notify(r.error, 'error');
+                          else update(r);
+                        }}
+                      >
+                        Accept
+                      </button>
+                      {i.sampleId && (
+                        <button className="btn sm" disabled={!lay} onClick={() => markFailed(i.well)}>
+                          Mark failed
+                        </button>
+                      )}
+                    </span>
+                  )}
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 // ------------------------------------------------------------------ 4. results
 
 function Page({ fs, revision }: PluginPageProps<MacsplexState>) {
@@ -613,34 +808,24 @@ function Page({ fs, revision }: PluginPageProps<MacsplexState>) {
   const res = useMemo(() => analyse(fs, s), [fs, s, revision]);
   const ok = !('error' in res);
   const hasLayout = !!layoutOf(fs, s);
-  // the export tables are built only when exporting (the gate check reads events of every well)
-  const SHEETS = ['donors', 'summary', 'beads', 'wells', 'blanks', 'gates', 'run'] as const;
-  const sheet = (r: ReturnType<typeof analyse>, st: MacsplexState, name: (typeof SHEETS)[number]) => {
-    if ('error' in r) return [];
-    if (name === 'donors') return tableRows(r.donors, DONOR_COLS);
-    if (name === 'summary') return tableRows(r.summary, SUMMARY_COLS);
-    if (name === 'beads') return tableRows(r.beads, BEAD_COLS);
-    if (name === 'wells') return tableRows(r.wells, WELL_COLS);
-    if (name === 'blanks') return tableRows(r.blanks, BLANK_COLS);
-    if (name === 'gates') return tableRows(gateCheck(fs, st), GATE_COLS);
-    return Object.entries(r.run).map(([k, v]) => [k, v]);
-  };
+  const mode = normalizeModeOf(s);
   // an export with unconfirmed gates says so in its file name (and in the run sheet)
   const draft = ok && String(res.run.plate_flags).includes('gates_not_confirmed') ? '-DRAFT' : '';
   const second = secondReporter(fs, s);
+  const SHEETS = exportSheets(s);
+  const control = mode === 'isotype' ? 'isotype wells' : 'blank';
   const exportAll = () => {
-    const runs = [s, ...(second ? [{ ...s, reporter: second }] : [])].map((st) => ({ st, r: analyse(fs, st) }));
-    const bad = runs.map((x) => ('error' in x.r ? x.r.error : '')).find(Boolean);
-    if (bad) return fs.notify(`Not exported: ${bad}`, 'error');
-    const tag = (st: MacsplexState) => (runs.length > 1 ? ` ${reporterLabel(fs, st.reporter)}`.replace(/[\\/?*[\]:]/g, '_').slice(0, 31 - 'summary'.length) : '');
-    void fs.saveXlsx(`macsplex${draft}`, [...runs.flatMap(({ st, r }) => SHEETS.map((name) => ({ name: name + tag(st), rows: sheet(r, st, name) }))), { name: 'gate_points', rows: gatePoints(fs, s) }]);
+    const error = exportWorkbook(fs, s);
+    if (error) fs.notify(`Not exported: ${error}`, 'error');
   };
   return (
     <div style={{ display: 'grid', gap: 12, maxWidth: 1200 }}>
       <p className="hint">
         MACSPlex, method v{METHOD_VERSION}. Value per bead and well: median of the reporter in the bead gate, minus the mean of that bead's medians in the
-        well's blank group (beads-only wells). Normalized: {s.normalizers.length ? `divided by the mean of ${s.normalizers.join(', ')} in the same well` : 'off'}.
-        {s.modelB ? ` Model B: offsets from unstained wells, minus the mean of ${ISOTYPES.join(' and ')} in the same well.` : ''} No detection call; low event
+        well's blank group (beads-only wells). Normalised to:{' '}
+        {mode === 'control' ? 'the control well (net per replicate, S/B, log2 S/B)' : mode === 'isotype' ? 'the isotype wells (net per replicate, S/B, log2 S/B; the blank is not subtracted first)' : mode === 'tspn' ? `the mean of ${s.normalizers.join(', ')} in the same well` : 'nothing'}.
+        {s.modelB ? ` Model B: offsets from unstained wells, minus the mean of the isotype BEADS (${ISOTYPES.join(' and ')}) in the same well.` : ''}
+        {mode === 'control' || mode === 'isotype' ? ` "Detected" is a rule of thumb: 2 or more replicates, every net above 0 and S/B at least sbDetect.` : ''} Low event
         counts and other issues are highlighted, never removed.
       </p>
       <TemplateCard fs={fs} s={s} update={update} />
@@ -655,7 +840,7 @@ function Page({ fs, revision }: PluginPageProps<MacsplexState>) {
                 Excel (all tables{second ? ', both reporters' : ''})
               </button>
               {SHEETS.map((name) => (
-                <button key={name} className="btn sm" onClick={() => void fs.saveCsv(`macsplex${draft}-${name}${second ? `-${reporterLabel(fs, s.reporter)}` : ''}`, sheet(res, s, name))}>
+                <button key={name} className="btn sm" onClick={() => void fs.saveCsv(`macsplex${draft}-${name}${second ? `-${reporterLabel(fs, s.reporter)}` : ''}`, sheetRows(fs, res, s, name))}>
                   {name}.csv
                 </button>
               ))}
@@ -664,8 +849,17 @@ function Page({ fs, revision }: PluginPageProps<MacsplexState>) {
         }
       >
         <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', alignItems: 'center' }}>
+          <label>
+            Normalise to{' '}
+            <select className="inp" style={{ width: 'auto' }} aria-label="Normalise to" value={mode} onChange={(e) => update({ normalize: e.target.value as NormalizeMode })}>
+              <option value="control">control well (beads only)</option>
+              <option value="isotype">isotype wells (isotype antibody instead of detection antibody)</option>
+              <option value="tspn">tetraspanins</option>
+              <option value="none">none</option>
+            </select>
+          </label>
+          {mode === 'tspn' && (
           <span title="Take a marker out when it was used to isolate the EVs (MicroBeads): its epitope is blocked">
-            Normalize to{' '}
             {TETRASPANINS.map((b) => (
               <label key={b} style={{ marginLeft: 8 }}>
                 <input
@@ -678,11 +872,12 @@ function Page({ fs, revision }: PluginPageProps<MacsplexState>) {
               </label>
             ))}
           </span>
+          )}
           <label>
-            <input type="checkbox" checked={s.modelB} onChange={(e) => update({ modelB: e.target.checked })} /> Model B (isotype-referenced, for PS/PE probes)
+            <input type="checkbox" checked={s.modelB} onChange={(e) => update({ modelB: e.target.checked })} /> Model B (isotype BEADS in the same well, not isotype wells; for PS/PE probes)
           </label>
           <details>
-            <summary className="hint">Limits (highlight only; they never remove a value)</summary>
+            <summary className="hint">Limits (flags; bead_map and reference_map also ask for a decision. No limit removes a value; sbFloor and sbDetect enter S/B and detected)</summary>
             <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
               {(Object.keys(DEFAULT_LIMITS) as (keyof Limits)[]).map((k) => (
                 <label key={k} style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
@@ -690,7 +885,7 @@ function Page({ fs, revision }: PluginPageProps<MacsplexState>) {
                   <DraftInput
                     width={80}
                     label={k}
-                    value={String(s.limits[k])}
+                    value={String(s.limits[k] ?? DEFAULT_LIMITS[k])}
                     onSave={(v) => {
                       const n = Number(v.replace(',', '.'));
                       if (v.trim() === '' || !Number.isFinite(n)) return fs.notify(`${k}: "${v}" is not a number; the limit is unchanged.`, 'error');
@@ -702,6 +897,7 @@ function Page({ fs, revision }: PluginPageProps<MacsplexState>) {
             </div>
           </details>
         </div>
+        <Warning text={ok ? res.warning : ''} />
         {!ok ? (
           <p className="hint">{res.error}</p>
         ) : (
@@ -714,17 +910,23 @@ function Page({ fs, revision }: PluginPageProps<MacsplexState>) {
             {res.donors.length > 0 && (
               <>
                 <b>Donors: each donor counts once (mean of its wells); mean_A, SD, CV over donors, n = donors</b>
-                <Table rows={tableRows(res.donors, DONOR_COLS)} maxHeight={360} />
+                <Table rows={tableRows(res.donors, columnsFor(DONOR_COLS, s))} maxHeight={360} />
               </>
             )}
-            {hasLayout && (
+            {hasLayout && (mode === 'control' || mode === 'isotype') && (
               <>
-                <b>Replicate groups (technical replicates): mean of blank-subtracted values (mean_A), SD, CV, n; normalized mean</b>
-                <Table rows={tableRows(res.summary, SUMMARY_COLS)} />
+                <b>{`Normalised to the ${mode === 'isotype' ? 'isotype wells' : 'control well (beads only)'}: each technical replicate, net = replicate minus ${mode === 'isotype' ? 'isotype mean' : 'blank'}, fold and S/B against it (floor ${s.limits.sbFloor ?? DEFAULT_LIMITS.sbFloor})`}</b>
+                <Table rows={normalizedTable(res.normalized, control)} />
               </>
             )}
-            <b>Per well and bead: events, median, 95% CI{hasLayout ? ', blank-subtracted and normalized values' : ''}</b>
-            <Table rows={tableRows(res.beads, BEAD_COLS)} maxHeight={300} />
+            {hasLayout && mode !== 'control' && mode !== 'isotype' && (
+              <>
+                <b>Replicate groups (technical replicates): mean of blank-subtracted values (mean_A), SD, CV, n{mode === 'tspn' ? '; normalized mean' : ''}</b>
+                <Table rows={tableRows(res.summary, columnsFor(SUMMARY_COLS, s))} />
+              </>
+            )}
+            <b>Per well and bead: events, median, 95% CI{hasLayout ? `, blank-subtracted${mode === 'tspn' ? ' and normalized' : ''} values` : ''}</b>
+            <Table rows={tableRows(res.beads, columnsFor(BEAD_COLS, s))} maxHeight={300} />
             <b>Wells: volume, single beads, % assigned, acquisition order, flags</b>
             <Table rows={tableRows(res.wells, WELL_COLS)} maxHeight={260} />
             <p className="hint">
@@ -742,9 +944,9 @@ const plugin: FlowStatePlugin<MacsplexState> = {
   apiVersion: PLUGIN_API_VERSION,
   id: 'macsplex',
   name: 'MACSPlex',
-  version: '0.6.0',
+  version: '0.9.1',
   description:
-    'MACSPlex bead assays: gating from a CytExpert template in checked steps, blank subtraction, tetraspanin normalization, replicate summaries, QC flags.',
+    'MACSPlex bead assays: gating from a CytExpert template in checked steps, blank subtraction, normalisation to the control well, replicate summaries, QC flags.',
   author: 'Faeze',
   Page,
   parseState,
